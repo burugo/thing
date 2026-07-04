@@ -20,13 +20,30 @@ func (pi *PostgreSQLIntrospector) GetTableInfo(ctx context.Context, tableName st
 		return nil, fmt.Errorf("PostgreSQLIntrospector: DB is nil")
 	}
 
+	var tableOID int64
+	var resolvedTableName string
+	oidQuery := `SELECT c.oid::bigint, c.relname
+		FROM pg_class c
+		WHERE c.oid = to_regclass($1)`
+	if err := pi.DB.QueryRowContext(ctx, oidQuery, tableName).Scan(&tableOID, &resolvedTableName); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("resolve postgres table %q: %w", tableName, err)
+	}
+
 	// 1. 获取字段信息
-	colQuery := `SELECT column_name, data_type, is_nullable, column_default
-		FROM information_schema.columns
-		WHERE table_name = $1`
-	colRows, err := pi.DB.QueryContext(ctx, colQuery, tableName)
+	colQuery := `SELECT a.attname,
+			format_type(a.atttypid, a.atttypmod),
+			CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END,
+			pg_get_expr(ad.adbin, ad.adrelid)
+		FROM pg_attribute a
+		LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+		WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+		ORDER BY a.attnum`
+	colRows, err := pi.DB.QueryContext(ctx, colQuery, tableOID)
 	if err != nil {
-		return nil, fmt.Errorf("information_schema.columns failed: %w", err)
+		return nil, fmt.Errorf("pg_attribute columns failed: %w", err)
 	}
 	defer colRows.Close()
 
@@ -63,8 +80,8 @@ func (pi *PostgreSQLIntrospector) GetTableInfo(ctx context.Context, tableName st
 	pkQuery := `SELECT a.attname
 		FROM pg_index i
 		JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-		WHERE i.indrelid = $1::regclass AND i.indisprimary`
-	pkRows, err := pi.DB.QueryContext(ctx, pkQuery, tableName)
+		WHERE i.indrelid = $1 AND i.indisprimary`
+	pkRows, err := pi.DB.QueryContext(ctx, pkQuery, tableOID)
 	if err != nil {
 		return nil, fmt.Errorf("pg_index primary key: %w", err)
 	}
@@ -89,10 +106,9 @@ func (pi *PostgreSQLIntrospector) GetTableInfo(ctx context.Context, tableName st
 	// 3. 唯一约束（列级）
 	uniqQuery := `SELECT a.attname
 		FROM pg_constraint c
-		JOIN pg_class t ON c.conrelid = t.oid
-		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
-		WHERE c.contype = 'u' AND t.relname = $1`
-	uniqRows, err := pi.DB.QueryContext(ctx, uniqQuery, tableName)
+		JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+		WHERE c.contype = 'u' AND c.conrelid = $1`
+	uniqRows, err := pi.DB.QueryContext(ctx, uniqQuery, tableOID)
 	if err != nil {
 		return nil, fmt.Errorf("pg_constraint unique: %w", err)
 	}
@@ -115,8 +131,12 @@ func (pi *PostgreSQLIntrospector) GetTableInfo(ctx context.Context, tableName st
 	}
 
 	// 4. 索引信息
-	idxQuery := `SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1`
-	idxRows, err := pi.DB.QueryContext(ctx, idxQuery, tableName)
+	idxQuery := `SELECT ic.relname, pg_get_indexdef(i.indexrelid)
+		FROM pg_index i
+		JOIN pg_class ic ON ic.oid = i.indexrelid
+		WHERE i.indrelid = $1 AND NOT i.indisprimary
+		ORDER BY ic.relname`
+	idxRows, err := pi.DB.QueryContext(ctx, idxQuery, tableOID)
 	if err != nil {
 		return nil, fmt.Errorf("pg_indexes: %w", err)
 	}
@@ -129,12 +149,13 @@ func (pi *PostgreSQLIntrospector) GetTableInfo(ctx context.Context, tableName st
 		}
 		// 解析列名
 		cols := parsePgIndexColumns(def)
-		unique := strings.Contains(def, "UNIQUE INDEX") || strings.Contains(def, "UNIQUE CONSTRAINT")
+		upperDef := strings.ToUpper(def)
+		unique := strings.Contains(upperDef, "UNIQUE INDEX") || strings.Contains(upperDef, "UNIQUE CONSTRAINT")
 		if name == "" || len(cols) == 0 {
 			continue
 		}
 		// 跳过主键索引
-		if name == "" || name == tableName+"_pkey" {
+		if name == "" || name == resolvedTableName+"_pkey" {
 			continue
 		}
 		indexes = append(indexes, driversSchema.IndexInfo{

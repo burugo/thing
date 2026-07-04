@@ -1,29 +1,25 @@
-package utils
+package schema
 
 import (
 	"errors"
 	"reflect"
 
 	log "github.com/burugo/thing/internal/logging"
-
-	"github.com/burugo/thing/internal/schema"
 )
 
 // FindChangedFieldsSimple compares two structs (original and updated) using cached metadata
 // for optimized comparison.
-// It requires access to internal/schema types, so it lives in utils for now
-// but could potentially be moved if dependencies change.
-func FindChangedFieldsSimple[T any](original, updated *T, info *schema.ModelInfo) (map[string]interface{}, error) {
+func FindChangedFieldsSimple[T any](original, updated *T, info *ModelInfo) (map[string]interface{}, error) {
 	changed := make(map[string]interface{})
 
 	// Robust nil pointer checks
 	origVal := reflect.ValueOf(original)
 	updVal := reflect.ValueOf(updated)
 	if origVal.Kind() == reflect.Ptr && origVal.IsNil() {
-		return changed, errors.New("FindChangedFieldsSimple: original is nil pointer")
+		return changed, errors.New("find changed fields: original is nil pointer")
 	}
 	if updVal.Kind() == reflect.Ptr && updVal.IsNil() {
-		return changed, errors.New("FindChangedFieldsSimple: updated is nil pointer")
+		return changed, errors.New("find changed fields: updated is nil pointer")
 	}
 
 	originalVal := origVal.Elem()
@@ -72,12 +68,8 @@ func FindChangedFieldsSimple[T any](original, updated *T, info *schema.ModelInfo
 			continue
 		}
 
-		// Optimized comparison based on kind or IsZero function
-		if fieldInfo.IsZero != nil {
-			areEqual := reflect.DeepEqual(oField.Interface(), uField.Interface())
-			if !areEqual {
-				changed[fieldInfo.DBColumn] = uField.Interface()
-			}
+		if !reflect.DeepEqual(oField.Interface(), uField.Interface()) {
+			changed[fieldInfo.DBColumn] = uField.Interface()
 		}
 	}
 

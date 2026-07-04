@@ -46,3 +46,12 @@ func TestMockCacheStoresValuesAndReportsCounters(t *testing.T) {
 	_, err = cache.Get(ctx, "raw")
 	assert.True(t, errors.Is(err, common.ErrNotFound))
 }
+
+func TestMockCacheMGetModelRejectsMismatchedInputs(t *testing.T) {
+	cache := thingtest.NewMockCache()
+	errs := cache.MGetModel(context.Background(), []string{"one", "two"}, []interface{}{&struct{ Name string }{}})
+	require.Len(t, errs, 2)
+	for _, err := range errs {
+		require.Error(t, err)
+	}
+}

@@ -5,13 +5,12 @@ package schema
 import (
 	"fmt"
 	"reflect"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	log "github.com/burugo/thing/internal/logging"
+	"github.com/burugo/thing/internal/utils"
 
 	driversSchema "github.com/burugo/thing/drivers/schema"
 )
@@ -20,15 +19,14 @@ import (
 
 // ComparableFieldInfo holds pre-computed metadata for a single field used during comparisons.
 type ComparableFieldInfo struct {
-	GoName       string                     // Go field name
-	DBColumn     string                     // Database column name
-	Index        []int                      // Index for fast field access via FieldByIndex
-	IsZero       func(v reflect.Value) bool // Function to check if value is zero/empty
-	Kind         reflect.Kind               // Field kind (string, int, struct, etc.)
-	Type         reflect.Type               // Field type (for more detailed type checking)
-	IsEmbedded   bool                       // Whether this is from an embedded struct
-	IgnoreInDiff bool                       // Whether to ignore this field during diffing (e.g., tags like db:"-")
-	DefaultValue *string                    // Parsed default value from db tag
+	GoName       string       // Go field name
+	DBColumn     string       // Database column name
+	Index        []int        // Index for fast field access via FieldByIndex
+	Kind         reflect.Kind // Field kind (string, int, struct, etc.)
+	Type         reflect.Type // Field type (for more detailed type checking)
+	IsEmbedded   bool         // Whether this is from an embedded struct
+	IgnoreInDiff bool         // Whether to ignore this field during diffing (e.g., tags like db:"-")
+	DefaultValue *string      // Parsed default value from db tag
 }
 
 // TableInfo holds the actual schema info introspected from the database (internal use only).
@@ -197,7 +195,7 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 						}
 					}
 					if columnName == "" {
-						columnName = ToSnakeCase(baseField.Name)
+						columnName = utils.ToSnakeCase(baseField.Name)
 					}
 					currentFieldName = baseField.Name
 					fieldType = baseField.Type
@@ -206,12 +204,10 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 					rootInfo.Fields = append(rootInfo.Fields, currentFieldName)
 					rootInfo.FieldToColumnMap[currentFieldName] = columnName
 					rootInfo.ColumnToFieldMap[columnName] = currentFieldName
-					zeroChecker := getZeroChecker(fieldType)
 					rootInfo.CompareFields = append(rootInfo.CompareFields, ComparableFieldInfo{
 						GoName:       currentFieldName,
 						DBColumn:     columnName,
 						Index:        fullIndex,
-						IsZero:       zeroChecker,
 						Kind:         fieldType.Kind(),
 						Type:         fieldType,
 						IsEmbedded:   true,
@@ -250,12 +246,11 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 					}
 				}
 				if columnName == "" {
-					columnName = ToSnakeCase(field.Name)
+					columnName = utils.ToSnakeCase(field.Name)
 				}
 				currentFieldName = field.Name
 				fieldType = field.Type
 				fullIndex := []int{i}
-				zeroChecker := getZeroChecker(fieldType)
 				// Ensure maps are populated for default fields
 				rootInfo.Columns = append(rootInfo.Columns, columnName)
 				rootInfo.Fields = append(rootInfo.Fields, currentFieldName)
@@ -265,7 +260,6 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 					GoName:       currentFieldName,
 					DBColumn:     columnName,
 					Index:        fullIndex,
-					IsZero:       zeroChecker,
 					Kind:         fieldType.Kind(),
 					Type:         fieldType,
 					IsEmbedded:   isEmbedded,
@@ -340,32 +334,6 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 	return &info, nil
 }
 
-// getZeroChecker returns a function optimized for checking if a value of a specific type is zero.
-func getZeroChecker(t reflect.Type) func(v reflect.Value) bool {
-	zero := reflect.Zero(t)
-	switch t.Kind() {
-	case reflect.String:
-		return func(v reflect.Value) bool { return v.Len() == 0 }
-	case reflect.Slice, reflect.Map:
-		return func(v reflect.Value) bool { return v.IsNil() || v.Len() == 0 }
-	case reflect.Ptr, reflect.Interface:
-		return func(v reflect.Value) bool { return v.IsNil() }
-	case reflect.Struct:
-		// Special handling for time.Time
-		if t == reflect.TypeOf(time.Time{}) {
-			return func(v reflect.Value) bool {
-				ts, ok := v.Interface().(time.Time)
-				return ok && ts.IsZero()
-			}
-		}
-		// Generic struct comparison (can be slower)
-		return func(v reflect.Value) bool { return v.Interface() == zero.Interface() }
-	default:
-		// Use direct comparison for basic types
-		return func(v reflect.Value) bool { return v.Interface() == zero.Interface() }
-	}
-}
-
 // getTableNameFromType determines the database table name for a given model type.
 // It prioritizes the TableName() method if implemented, otherwise uses snake_case of the struct name.
 func getTableNameFromType(modelType reflect.Type) string {
@@ -384,7 +352,7 @@ func getTableNameFromType(modelType reflect.Type) string {
 	}
 
 	// Fallback to snake_case plural of the struct name
-	return ToSnakeCase(modelType.Name()) + "s" // Simple pluralization
+	return utils.ToSnakeCase(modelType.Name()) + "s" // Simple pluralization
 }
 
 func appendProgrammaticIndexes(modelType reflect.Type, info *ModelInfo) error {
@@ -490,16 +458,6 @@ func effectiveIndexName(tableName string, idx IndexInfo) string {
 		return fmt.Sprintf("uniq_%s_%s", tableName, idx.Columns[0])
 	}
 	return fmt.Sprintf("idx_%s_%s", tableName, idx.Columns[0])
-}
-
-// ToSnakeCase converts a string from CamelCase to snake_case.
-func ToSnakeCase(str string) string {
-	matchFirstCap := regexp.MustCompile("(.)([A-Z][a-z]+)")
-	matchAllCap := regexp.MustCompile("([a-z0-9])([A-Z])")
-
-	snake := matchFirstCap.ReplaceAllString(str, "${1}_${2}")
-	snake = matchAllCap.ReplaceAllString(snake, "${1}_${2}")
-	return strings.ToLower(snake)
 }
 
 // ConvertTableInfo converts a drivers/schema.TableInfo to internal/schema.TableInfo (deep copy).

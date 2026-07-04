@@ -407,6 +407,33 @@ func TestCountPrecise_LargeResultSetExact(t *testing.T) {
 	assert.Equal(t, int64(visible+hidden), approx)
 }
 
+func TestFetch_IncompleteKeepItemScanDoesNotCacheTruncatedCount(t *testing.T) {
+	thing.SetLogLevel(thing.LogSilent)
+	t.Cleanup(func() { thing.SetLogLevel(thing.LogDefault) })
+
+	th, mockCache, cleanup := setupVisibilityPostThing(t)
+	defer cleanup()
+
+	// _fetch_data scans at most 20 batches of 300 rows while searching for
+	// KeepItem-visible rows. More hidden rows than that forces the protective
+	// early-stop path, where the visible ID list is intentionally incomplete.
+	const hiddenRowsBeyondScanLimit = 6001
+	for i := 0; i < hiddenRowsBeyondScanLimit; i++ {
+		require.NoError(t, th.Save(&VisibilityPost{Title: "overflow", Hidden: true}))
+	}
+
+	params := thing.QueryParams{Where: "title = ?", Args: []interface{}{"overflow"}, Order: "id ASC"}
+	mockCache.Reset()
+
+	rows, err := th.Query(params).Fetch(0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 0)
+
+	count, err := th.Query(params).Count()
+	require.NoError(t, err)
+	assert.Equal(t, int64(hiddenRowsBeyondScanLimit), count, "Count must not reuse a truncated KeepItem-filtered scan")
+}
+
 // TestKeepItemFieldChange_AutoInvalidatesListCache verifies that changing a
 // declared KeepItem field via Save automatically invalidates list/count caches
 // whose WHERE clause does not mention that field.

@@ -1,6 +1,9 @@
 package thing
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestCacheCandidateColumnsUsesChangedColumnsForUpdates(t *testing.T) {
 	fieldValues := map[string]interface{}{
@@ -47,5 +50,18 @@ func TestCacheCandidateColumnsUsesAllModelColumnsWhenForced(t *testing.T) {
 
 	if len(got) != len(fieldValues) || !got["name"] || !got["email"] {
 		t.Fatalf("expected all model columns when forced, got %#v", got)
+	}
+}
+
+func TestLocalCacheMGetModelRejectsMismatchedInputs(t *testing.T) {
+	cache := &localCache{}
+	errs := cache.MGetModel(context.Background(), []string{"one", "two"}, []interface{}{&struct{ Name string }{}})
+	if len(errs) != 2 {
+		t.Fatalf("expected one error per key, got %d", len(errs))
+	}
+	for i, err := range errs {
+		if err == nil {
+			t.Fatalf("expected mismatch error at index %d", i)
+		}
 	}
 }

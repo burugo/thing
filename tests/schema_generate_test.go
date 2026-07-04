@@ -116,6 +116,100 @@ func TestGenerateAlterTableSQL_Postgres(t *testing.T) {
 	}
 }
 
+func TestGenerateAlterTableSQL_SQLiteTypeChangeRequiresManualMigration(t *testing.T) {
+	modelInfo := &schema.ModelInfo{
+		TableName: "users",
+		PkName:    "id",
+		CompareFields: []schema.ComparableFieldInfo{
+			{GoName: "ID", DBColumn: "id", Kind: reflect.Int64, Type: reflect.TypeOf(int64(0))},
+			{GoName: "Name", DBColumn: "name", Kind: reflect.String, Type: reflect.TypeOf("")},
+		},
+	}
+	tableInfo := &schema.TableInfo{
+		Name: "users",
+		Columns: []schema.ColumnInfo{
+			{Name: "id", DataType: "INTEGER", IsPrimary: true},
+			{Name: "name", DataType: "INTEGER"},
+		},
+		PrimaryKey: "id",
+	}
+
+	sqls, err := schema.GenerateAlterTableSQL(modelInfo, tableInfo, "sqlite")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	joined := strings.Join(sqls, "\n")
+	if strings.Contains(joined, "ALTER COLUMN") {
+		t.Fatalf("sqlite must not emit unsupported ALTER COLUMN TYPE SQL, got: %s", joined)
+	}
+	if !strings.Contains(joined, "manual") || !strings.Contains(joined, "type change") {
+		t.Fatalf("expected manual migration hint for sqlite type change, got: %s", joined)
+	}
+}
+
+func TestGenerateAlterTableSQL_PartialIndexPredicateChangeRecreatesIndex(t *testing.T) {
+	modelInfo := &schema.ModelInfo{
+		TableName: "users",
+		PkName:    "id",
+		CompareFields: []schema.ComparableFieldInfo{
+			{GoName: "ID", DBColumn: "id", Kind: reflect.Int64, Type: reflect.TypeOf(int64(0))},
+			{GoName: "Email", DBColumn: "email", Kind: reflect.String, Type: reflect.TypeOf("")},
+		},
+		UniqueIndexes: []schema.IndexInfo{{Name: "uniq_users_email_present", Columns: []string{"email"}, Unique: true, Where: "email <> ''"}},
+	}
+	tableInfo := &schema.TableInfo{
+		Name: "users",
+		Columns: []schema.ColumnInfo{
+			{Name: "id", DataType: "INTEGER", IsPrimary: true},
+			{Name: "email", DataType: "TEXT"},
+		},
+		Indexes:    []schema.IndexInfo{{Name: "uniq_users_email_present", Columns: []string{"email"}, Unique: true, Where: "email IS NOT NULL"}},
+		PrimaryKey: "id",
+	}
+
+	sqls, err := schema.GenerateAlterTableSQL(modelInfo, tableInfo, "sqlite")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	joined := strings.Join(sqls, "\n")
+	if !strings.Contains(joined, "DROP INDEX") || !strings.Contains(joined, "WHERE email <> ''") {
+		t.Fatalf("expected partial index predicate change to drop and recreate index, got: %s", joined)
+	}
+}
+
+func TestGenerateAlterTableSQL_PartialIndexPredicateWhitespaceDoesNotRecreateIndex(t *testing.T) {
+	modelInfo := &schema.ModelInfo{
+		TableName: "users",
+		PkName:    "id",
+		CompareFields: []schema.ComparableFieldInfo{
+			{GoName: "ID", DBColumn: "id", Kind: reflect.Int64, Type: reflect.TypeOf(int64(0))},
+			{GoName: "Email", DBColumn: "email", Kind: reflect.String, Type: reflect.TypeOf("")},
+		},
+		UniqueIndexes: []schema.IndexInfo{{Name: "uniq_users_email_present", Columns: []string{"email"}, Unique: true, Where: " email <> '' "}},
+	}
+	tableInfo := &schema.TableInfo{
+		Name: "users",
+		Columns: []schema.ColumnInfo{
+			{Name: "id", DataType: "INTEGER", IsPrimary: true},
+			{Name: "email", DataType: "TEXT"},
+		},
+		Indexes:    []schema.IndexInfo{{Name: "uniq_users_email_present", Columns: []string{"email"}, Unique: true, Where: "email <> ''"}},
+		PrimaryKey: "id",
+	}
+
+	sqls, err := schema.GenerateAlterTableSQL(modelInfo, tableInfo, "sqlite")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	joined := strings.Join(sqls, "\n")
+	if strings.Contains(joined, "DROP INDEX") || strings.Contains(joined, "CREATE UNIQUE INDEX") {
+		t.Fatalf("whitespace-only partial index predicate difference should not recreate index, got: %s", joined)
+	}
+}
+
 func TestGenerateMigrationsTableSQL(t *testing.T) {
 	dialects := []string{"mysql", "postgres", "sqlite"}
 	expects := []string{"CREATE TABLE IF NOT EXISTS schema_migrations", "version", "applied_at"}

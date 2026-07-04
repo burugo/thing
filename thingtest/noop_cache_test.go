@@ -39,3 +39,12 @@ func TestNoOpCacheAlwaysMissesAndAcceptsWrites(t *testing.T) {
 	assert.True(t, locked)
 	require.NoError(t, cache.ReleaseLock(ctx, "lock"))
 }
+
+func TestNoOpCacheMGetModelRejectsMismatchedInputs(t *testing.T) {
+	cache := thingtest.NewNoOpCache()
+	errs := cache.MGetModel(context.Background(), []string{"one", "two"}, []interface{}{&struct{ ID int }{}})
+	require.Len(t, errs, 2)
+	for _, err := range errs {
+		require.Error(t, err)
+	}
+}

@@ -581,6 +581,11 @@ func (t *Thing[T]) preloadManyToMany(ctx context.Context, resultsVal reflect.Val
 
 	relatedIDsMap := make(map[interface{}][]interface{}) // localID -> []relatedID
 	allRelatedIDsSet := make(map[interface{}]struct{})
+	addRelatedID := func(ids []interface{}, id int64) []interface{} {
+		ids = append(ids, id)
+		allRelatedIDsSet[id] = struct{}{}
+		return ids
+	}
 	for _, localID := range localKeyValues {
 		cacheKey := fmt.Sprintf("%s%v", cacheKeyPrefix, localID)
 		var ids []interface{}
@@ -593,7 +598,7 @@ func (t *Thing[T]) preloadManyToMany(ctx context.Context, resultsVal reflect.Val
 					var idList []int64
 					if jsonErr := json.Unmarshal([]byte(val), &idList); jsonErr == nil {
 						for _, id := range idList {
-							ids = append(ids, id)
+							ids = addRelatedID(ids, id)
 						}
 						cacheHit = true
 					}
@@ -614,9 +619,8 @@ func (t *Thing[T]) preloadManyToMany(ctx context.Context, resultsVal reflect.Val
 					_ = rows.Close()
 					return fmt.Errorf("manyToMany scan error for %s: %w", joinTable, err)
 				}
-				ids = append(ids, rid)
+				ids = addRelatedID(ids, rid)
 				idList = append(idList, rid)
-				allRelatedIDsSet[rid] = struct{}{}
 			}
 			if err := rows.Err(); err != nil {
 				_ = rows.Close()

@@ -429,6 +429,13 @@ func ParseFieldsDSL(dsl string) (*JSONOptions, error) {
 			field := strings.TrimSpace(input[start:i])
 
 			if field == "" { // Should not happen with leading comma/whitespace skip, but for safety
+				if i < len(input) && input[i] == '}' {
+					return nil, errors.New("unmatched '}' in dsl")
+				}
+				if i < len(input) && input[i] == '{' {
+					return nil, errors.New("missing field name before '{' in dsl")
+				}
+				i++
 				continue
 			}
 
@@ -449,7 +456,7 @@ func ParseFieldsDSL(dsl string) (*JSONOptions, error) {
 				}
 
 				if braceCount != 0 {
-					return nil, errors.New("unmatched '{' in DSL")
+					return nil, errors.New("unmatched '{' in dsl")
 				}
 
 				nestedContent := input[nestStart : nestEnd-1]

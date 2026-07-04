@@ -57,6 +57,14 @@ func TestExpandInClausesExpandsSliceWhenInClauseIsNotLastCondition(t *testing.T)
 			wantRebound: `(status NOT IN ($1, $2) AND owner_id = $3) AND "deleted" = false`,
 			wantArgs:    []interface{}{"deleted", "archived", int64(7)},
 		},
+		{
+			name:        "nil in argument stays scalar and does not panic",
+			where:       `(id IN (?) AND status = ?) AND "deleted" = false`,
+			args:        []interface{}{nil, "active"},
+			wantWhere:   `(id IN (?) AND status = ?) AND "deleted" = false`,
+			wantRebound: `(id IN ($1) AND status = $2) AND "deleted" = false`,
+			wantArgs:    []interface{}{nil, "active"},
+		},
 	}
 
 	builder := sqlbuilder.NewSQLBuilder(postgres.Dialector{})

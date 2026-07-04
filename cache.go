@@ -145,18 +145,10 @@ func (t *Thing[T]) InvalidateQueryCaches(ctx context.Context) error {
 // --- Helper structs for cache update tasks (moved out of generic function for Go 1.18 compatibility) ---
 type cacheTask struct {
 	cacheKey    string
-	queryParams QueryParams
 	isListKey   bool
 	isCountKey  bool
 	needsAdd    bool
 	needsRemove bool
-}
-
-type finalWriteTask struct {
-	cacheKey  string
-	newList   []int64
-	newCount  int64
-	isListKey bool
 }
 
 // --- Incremental Cache Update Methods ---
@@ -261,7 +253,6 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 				// log.Printf("DEBUG Gather Task (%s): Deleted item matched query. Needs Remove.", cacheKey)
 				tasks = append(tasks, cacheTask{
 					cacheKey:    cacheKey,
-					queryParams: paramsRoot,
 					isListKey:   isListKey,
 					isCountKey:  isCountKey,
 					needsAdd:    false,
@@ -304,7 +295,6 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 				// log.Printf("DEBUG Gather Task (%s): Action determined: Add=%v, Remove=%v", cacheKey, needsAdd, needsRemove)
 				tasks = append(tasks, cacheTask{
 					cacheKey:    cacheKey,
-					queryParams: paramsRoot,
 					isListKey:   isListKey,
 					isCountKey:  isCountKey,
 					needsAdd:    needsAdd,
@@ -352,7 +342,7 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 	}
 
 	// --- Phase 3: Compute Updates & Identify Changes ---
-	writesNeeded := make(map[string]finalWriteTask)
+	writesNeeded := make(map[string]struct{})
 
 	for _, task := range tasks {
 		if readErrors[task.cacheKey] != nil {
@@ -373,21 +363,12 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 				// log.Printf("DEBUG Compute (%s): Needs Remove (due to query mismatch, soft delete, or delete op). Marking changed.", task.cacheKey)
 			}
 			if changed {
-				writesNeeded[task.cacheKey] = finalWriteTask{
-					cacheKey:  task.cacheKey,
-					newCount:  -1,
-					isListKey: true,
-				}
+				writesNeeded[task.cacheKey] = struct{}{}
 				// log.Printf("DEBUG Compute (%s): Identified list invalidation needed.", task.cacheKey)
 			}
 		} else if task.isCountKey {
 			if task.needsAdd || task.needsRemove {
-				writesNeeded[task.cacheKey] = finalWriteTask{
-					cacheKey:  task.cacheKey,
-					newList:   nil,
-					newCount:  -1,
-					isListKey: false,
-				}
+				writesNeeded[task.cacheKey] = struct{}{}
 				// log.Printf("DEBUG Compute (%s): Identified count invalidation needed.", task.cacheKey)
 			}
 		}
@@ -570,46 +551,6 @@ func determineCacheAction(isCreate, matchesOriginal, matchesCurrent bool, isKept
 	return needsAdd, needsRemove
 }
 
-// --- Internal Locker Implementation (Copied from internal/cache/cache_locker.go) ---
-// This is defined here to avoid import cycles.
-
-// CacheKeyLockManagerInternal manages a map of mutexes, one for each cache key.
-// It uses sync.Map for efficient concurrent access.
-type CacheKeyLockManagerInternal struct {
-	locks sync.Map // map[string]*sync.Mutex
-}
-
-// NewCacheKeyLockManagerInternal creates a new lock manager.
-func NewCacheKeyLockManagerInternal() *CacheKeyLockManagerInternal {
-	return &CacheKeyLockManagerInternal{}
-}
-
-// Lock acquires the mutex associated with the given cache key.
-// If the mutex does not exist, it is created.
-// This operation blocks until the lock is acquired.
-func (m *CacheKeyLockManagerInternal) Lock(key string) {
-	if key == "" {
-		return
-	}
-	mutex, _ := m.locks.LoadOrStore(key, &sync.Mutex{})
-	// log.Printf("DEBUG: Acquiring lock for key '%s'", key)
-	mutex.(*sync.Mutex).Lock()
-	// log.Printf("DEBUG: Acquired lock for key '%s'", key)
-}
-
-// Unlock releases the mutex associated with the given cache key.
-func (m *CacheKeyLockManagerInternal) Unlock(key string) {
-	if key == "" {
-		return
-	}
-	if mutex, ok := m.locks.Load(key); ok {
-		mutex.(*sync.Mutex).Unlock()
-		// log.Printf("DEBUG: Released lock for key '%s'", key)
-	} else {
-		log.Printf("WARN: Attempted to Unlock a key ('%s') that was not locked or doesn't exist.", key)
-	}
-}
-
 // CacheStats returns cache operation statistics for monitoring and hit/miss analysis.
 func (t *Thing[T]) CacheStats(ctx context.Context) CacheStats {
 	return t.cache.GetCacheStats(ctx)
@@ -617,20 +558,20 @@ func (t *Thing[T]) CacheStats(ctx context.Context) CacheStats {
 
 // --- Default Local Cache Implementation ---
 
-// ChannelLock implements a mutex using channel semantics
-type ChannelLock struct {
+// channelLock implements a mutex using channel semantics.
+type channelLock struct {
 	ch chan struct{}
 }
 
-// NewChannelLock creates a new channel-based lock
-func NewChannelLock() *ChannelLock {
-	return &ChannelLock{ch: make(chan struct{}, 1)}
+// newChannelLock creates a new channel-based lock.
+func newChannelLock() *channelLock {
+	return &channelLock{ch: make(chan struct{}, 1)}
 }
 
 // localCache implements CacheClient using in-memory sync.Map.
 type localCache struct {
 	store       sync.Map  // map[string]string
-	lockPool    sync.Map  // map[string]*ChannelLock
+	lockPool    sync.Map  // map[string]*channelLock
 	counters    sync.Map  // map[string]*atomic.Int64
 	expiryStore sync.Map  // map[string]time.Time, stores expiration times
 	cleanupOnce sync.Once // ensures cleanup goroutine starts only once
@@ -700,18 +641,6 @@ func (m *localCache) Delete(ctx context.Context, key string) error {
 	m.store.Delete(key)
 	m.expiryStore.Delete(key) // Also remove expiration
 	return nil
-}
-
-func (m *localCache) Exists(key string) bool {
-	m.incrCounter("Exists")
-	_, ok := m.store.Load(key)
-	if ok && m.isExpired(key) {
-		// Remove expired key
-		m.store.Delete(key)
-		m.expiryStore.Delete(key)
-		return false
-	}
-	return ok
 }
 
 // isExpired checks if a key has expired
@@ -849,6 +778,13 @@ func (m *localCache) GetModel(ctx context.Context, key string, dest interface{})
 // MGetModel retrieves multiple models by key using sequential GetModel calls.
 func (m *localCache) MGetModel(ctx context.Context, keys []string, dests []interface{}) []error {
 	errs := make([]error, len(keys))
+	if len(keys) != len(dests) {
+		err := fmt.Errorf("mget model: keys and dests length mismatch: %d keys, %d dests", len(keys), len(dests))
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
 	for i, key := range keys {
 		errs[i] = m.GetModel(ctx, key, dests[i])
 	}
@@ -1081,9 +1017,9 @@ func (m *localCache) DeleteQueryIDs(ctx context.Context, queryKey string) error 
 }
 
 // getLock retrieves or creates a channel lock for the given key
-func (m *localCache) getLock(key string) *ChannelLock {
-	actual, _ := m.lockPool.LoadOrStore(key, NewChannelLock())
-	return actual.(*ChannelLock)
+func (m *localCache) getLock(key string) *channelLock {
+	actual, _ := m.lockPool.LoadOrStore(key, newChannelLock())
+	return actual.(*channelLock)
 }
 
 func (m *localCache) AcquireLock(ctx context.Context, lockKey string, expiration time.Duration) (bool, error) {

@@ -9,8 +9,8 @@ import (
 	log "github.com/burugo/thing/internal/logging"
 )
 
-// TypeMapping 定义 Go 类型到 SQL 类型的映射表
-var TypeMapping = map[string]map[string]string{
+// typeMapping defines Go type to SQL type mappings.
+var typeMapping = map[string]map[string]string{
 	"mysql": {
 		"int":       "INT",
 		"int8":      "TINYINT",
@@ -121,7 +121,7 @@ func formatDefaultValueForSQL(defaultValue string, goKind reflect.Kind, dialect 
 
 // GenerateCreateTableSQL 生成单表 CREATE TABLE 语句及后续的 CREATE INDEX 语句
 func GenerateCreateTableSQL(info *ModelInfo, dialect string) (string, error) {
-	typeMap, ok := TypeMapping[dialect]
+	typeMap, ok := typeMapping[dialect]
 	if !ok {
 		return "", fmt.Errorf("unsupported dialect: %s", dialect)
 	}
@@ -281,7 +281,7 @@ func GenerateCreateTableSQL(info *ModelInfo, dialect string) (string, error) {
 // tableInfo: 实际表结构（数据库 introspection 得到）
 // dialect: "mysql" | "postgres" | "sqlite"
 func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect string) ([]string, error) {
-	typeMap, ok := TypeMapping[dialect]
+	typeMap, ok := typeMapping[dialect]
 	if !ok {
 		return nil, fmt.Errorf("unsupported dialect: %s", dialect)
 	}
@@ -362,10 +362,13 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 			if dbCol.DataType != sqlType {
 				// 类型变更
 				var alterTypeSQL string
-				if dialect == "mysql" {
+				switch dialect {
+				case "mysql":
 					// MySQL 使用 MODIFY COLUMN
 					alterTypeSQL = fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s %s", tableName, col, sqlType)
-				} else {
+				case "sqlite":
+					alterTypeSQL = fmt.Sprintf("-- [manual] type change for %s.%s from %s to %s requires table rebuild", tableName, col, dbCol.DataType, sqlType)
+				default:
 					// PostgreSQL 等使用 ALTER COLUMN TYPE (假设为默认)
 					alterTypeSQL = fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s TYPE %s", tableName, col, sqlType)
 				}
@@ -455,6 +458,7 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 			// log.Printf("[DEBUG ALTER ADD] Index '%s' exists in DB. Checking for changes.", name)
 			// Index exists in both: Check for changes (Unique status or Columns)
 			// Note: Changing columns usually requires DROP + ADD, handled below by drop logic first.
+			whereChanged := !indexWhereMatches(mIdx.Where, dbIdx.Where)
 			if mIdx.Unique != dbIdx.Unique {
 				log.Printf("Info (ALTER): Index '%s' on table '%s' needs uniqueness change (requires DROP+ADD).", name, tableName)
 				dropSQL := generateDropIndexSQL(tableName, name, dialect)
@@ -466,9 +470,9 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 				if !containsSQL(sqls, createSQL) {
 					sqls = append(sqls, createSQL)
 				}
-			} else if !equalStringSlice(mIdx.Columns, dbIdx.Columns) || !indexWherePresenceMatches(mIdx.Where, dbIdx.Where) {
+			} else if !equalStringSlice(mIdx.Columns, dbIdx.Columns) || whereChanged {
 				// Columns differ, requires DROP + ADD
-				log.Printf("Info (ALTER): Index '%s' on table '%s' needs column change (requires DROP+ADD). Model:[%s], DB:[%s]", name, tableName, strings.Join(mIdx.Columns, ","), strings.Join(dbIdx.Columns, ","))
+				log.Printf("Info (ALTER): Index '%s' on table '%s' needs definition change (requires DROP+ADD). Model:[%s WHERE %s], DB:[%s WHERE %s]", name, tableName, strings.Join(mIdx.Columns, ","), mIdx.Where, strings.Join(dbIdx.Columns, ","), dbIdx.Where)
 				dropSQL := generateDropIndexSQL(tableName, name, dialect)
 				if !containsSQL(sqls, dropSQL) {
 					sqls = append(sqls, dropSQL)
@@ -484,14 +488,14 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 	// Find indexes to DROP
 	for name, dbIdx := range dbIndexes {
 		modelIdx, exists := modelIndexes[name]
-		if !exists || modelIdx.Unique != dbIdx.Unique || !equalStringSlice(modelIdx.Columns, dbIdx.Columns) || !indexWherePresenceMatches(modelIdx.Where, dbIdx.Where) {
+		if !exists || modelIdx.Unique != dbIdx.Unique || !equalStringSlice(modelIdx.Columns, dbIdx.Columns) || !indexWhereMatches(modelIdx.Where, dbIdx.Where) {
 			// Drop if: not in model OR uniqueness differs OR columns differ (and wasn't handled by ADD/MODIFY above)
 			// Avoid dropping generated indexes if the column still exists and requires one
 			// Check if the model index that *should* exist (based on columns/unique) has a *different* name
 			shouldDrop := true
 			potentialModelMatchName := ""
 			for mName, mIdx := range modelIndexes {
-				if equalStringSlice(dbIdx.Columns, mIdx.Columns) && dbIdx.Unique == mIdx.Unique && indexWherePresenceMatches(mIdx.Where, dbIdx.Where) {
+				if equalStringSlice(dbIdx.Columns, mIdx.Columns) && dbIdx.Unique == mIdx.Unique && indexWhereMatches(mIdx.Where, dbIdx.Where) {
 					potentialModelMatchName = mName
 					break
 				}
@@ -507,7 +511,7 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 
 			// If the DB index didn't match any model index by name, and doesn't match any model index by definition (cols/unique) either,
 			// then it's truly orphaned and should be dropped.
-			if exists && (modelIdx.Unique != dbIdx.Unique || !equalStringSlice(modelIdx.Columns, dbIdx.Columns) || !indexWherePresenceMatches(modelIdx.Where, dbIdx.Where)) {
+			if exists && (modelIdx.Unique != dbIdx.Unique || !equalStringSlice(modelIdx.Columns, dbIdx.Columns) || !indexWhereMatches(modelIdx.Where, dbIdx.Where)) {
 				// Already handled by ADD section (DROP + ADD)
 				shouldDrop = false
 			}
@@ -577,10 +581,8 @@ func generateCreateIndexSQL(tableName, indexName string, columns []string, uniqu
 	return sql + ";"
 }
 
-func indexWherePresenceMatches(modelWhere, dbWhere string) bool {
-	modelHasPredicate := strings.TrimSpace(modelWhere) != ""
-	dbHasPredicate := strings.TrimSpace(dbWhere) != ""
-	return modelHasPredicate == dbHasPredicate
+func indexWhereMatches(modelWhere, dbWhere string) bool {
+	return strings.TrimSpace(modelWhere) == strings.TrimSpace(dbWhere)
 }
 
 // generateDropIndexSQL generates the DROP INDEX statement.

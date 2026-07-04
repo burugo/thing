@@ -2,6 +2,7 @@ package thing_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/burugo/thing"
 	"github.com/stretchr/testify/assert"
@@ -215,6 +216,27 @@ func TestParseFieldsDSL_ToJsonOptions(t *testing.T) {
 			}
 			if !tt.expectFn(options) {
 				t.Errorf("For DSL '%s', expected conditions not met. Got options: %+v", tt.dsl, options)
+			}
+		})
+	}
+}
+
+func TestParseFieldsDSL_MalformedBracesReturnError(t *testing.T) {
+	for _, dsl := range []string{"}", "{", "a,}", "a{b"} {
+		t.Run(dsl, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() {
+				_, err := thing.ParseFieldsDSL(dsl)
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("expected error for malformed DSL %q", dsl)
+				}
+			case <-time.After(100 * time.Millisecond):
+				t.Fatalf("ParseFieldsDSL did not return for malformed DSL %q", dsl)
 			}
 		})
 	}

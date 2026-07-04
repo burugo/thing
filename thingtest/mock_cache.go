@@ -231,6 +231,13 @@ func (m *MockCache) GetCacheStats(ctx context.Context) thing.CacheStats {
 
 func (m *MockCache) MGetModel(ctx context.Context, keys []string, dests []interface{}) []error {
 	errs := make([]error, len(keys))
+	if len(keys) != len(dests) {
+		err := fmt.Errorf("mget model: keys and dests length mismatch: %d keys, %d dests", len(keys), len(dests))
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
 	for i, key := range keys {
 		errs[i] = m.GetModel(ctx, key, dests[i])
 	}

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 	"time"
 
 	log "github.com/burugo/thing/internal/logging"
@@ -274,22 +273,6 @@ func (a *Adapter) Exec(ctx context.Context, query string, args ...interface{}) (
 	reboundQuery := a.builder.Rebind(query)
 	start := time.Now()
 
-	// Detect INSERT and add RETURNING id if not present
-	isInsert := strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "INSERT")
-	if isInsert && !strings.Contains(strings.ToUpper(query), "RETURNING") {
-		reboundQuery += " RETURNING id"
-		var lastInsertID int64
-		row := a.db.QueryRowContext(ctx, reboundQuery, args...)
-		err := row.Scan(&lastInsertID)
-		duration := time.Since(start)
-		if err != nil {
-			log.Errorf("DB Exec Error (PostgreSQL INSERT RETURNING) (%s): %v", duration, err)
-			return nil, fmt.Errorf("postgres ExecContext error (insert returning): %w", err)
-		}
-		log.Printf("DB Exec (PostgreSQL INSERT RETURNING): %s [%v] (LastInsertID: %d, %s)", reboundQuery, args, lastInsertID, duration)
-		return &pgResult{lastInsertID: lastInsertID, rowsAffected: 1}, nil
-	}
-
 	result, err := a.db.ExecContext(ctx, reboundQuery, args...)
 	duration := time.Since(start)
 	if err != nil {
@@ -548,21 +531,6 @@ func (tx *Tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.
 	reboundQuery := tx.builder.Rebind(query)
 	start := time.Now()
 
-	isInsert := strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "INSERT")
-	if isInsert && !strings.Contains(strings.ToUpper(query), "RETURNING") {
-		reboundQuery += " RETURNING id"
-		var lastInsertID int64
-		row := tx.tx.QueryRowContext(ctx, reboundQuery, args...)
-		err := row.Scan(&lastInsertID)
-		duration := time.Since(start)
-		if err != nil {
-			log.Errorf("DB Tx Exec Error (PostgreSQL INSERT RETURNING) (%s): %v", duration, err)
-			return nil, fmt.Errorf("postgres Tx ExecContext error (insert returning): %w", err)
-		}
-		log.Printf("DB Tx Exec (PostgreSQL INSERT RETURNING): %s [%v] (LastInsertID: %d, %s)", reboundQuery, args, lastInsertID, duration)
-		return &pgResult{lastInsertID: lastInsertID, rowsAffected: 1}, nil
-	}
-
 	result, err := tx.tx.ExecContext(ctx, reboundQuery, args...)
 	duration := time.Since(start)
 	if err != nil {
@@ -573,20 +541,6 @@ func (tx *Tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.
 	log.Printf("DB Tx Exec (PostgreSQL): %s [%v] (Affected: %d) (%s)", reboundQuery, args, rowsAffected, duration)
 	return result, nil
 }
-
-// --- Placeholder Rebinding Helper ---
-
-// pgResult implements sql.Result for PostgreSQL INSERT RETURNING id
-// to support LastInsertID in ORM logic.
-type pgResult struct {
-	lastInsertID int64
-	rowsAffected int64
-}
-
-// Implement both LastInsertId (for sql.Result) and LastInsertID (for custom usage)
-func (r *pgResult) LastInsertId() (int64, error) { return r.lastInsertID, nil }
-func (r *pgResult) LastInsertID() (int64, error) { return r.lastInsertID, nil }
-func (r *pgResult) RowsAffected() (int64, error) { return r.rowsAffected, nil }
 
 // Register the PostgreSQL introspector factory at init time to avoid import cycles.
 func init() {

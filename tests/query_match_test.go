@@ -635,3 +635,21 @@ func TestCheckQueryMatch_NilPointerFieldComparison(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckQueryMatch_NilArgumentsReturnErrorsInsteadOfPanics(t *testing.T) {
+	modelInfo, err := schema.GetCachedModelInfo(reflect.TypeOf(MatchTestModel{}))
+	require.NoError(t, err)
+
+	model := MatchTestModel{Name: "Nil Args", Status: 1}
+	for _, params := range []thing.QueryParams{
+		{Where: "status > ?", Args: []interface{}{nil}},
+		{Where: "status IN (?)", Args: []interface{}{nil}},
+	} {
+		t.Run(params.Where, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				_, err := cache.CheckQueryMatch(&model, modelInfo.TableName, modelInfo.ColumnToFieldMap, toInternalQueryParams(params))
+				require.Error(t, err)
+			})
+		})
+	}
+}

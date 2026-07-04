@@ -545,14 +545,6 @@ func (a *SQLiteAdapter) DialectName() string {
 
 // Register the SQLite introspector factory at init time to avoid import cycles.
 func init() {
-	// Use a type assertion to get the underlying *sql.DB from the adapter
-	// and return a new SQLiteIntrospector
-	importThingRegister := func() {
-		// Import only for registration
-		importThing := struct{}{}
-		_ = importThing
-	}
-	_ = importThingRegister // avoid unused warning
 	thing.RegisterIntrospectorFactory("sqlite", func(adapter thing.DBAdapter) schema.Introspector {
 		db := adapter.DB()
 		return &SQLiteIntrospector{DB: db}

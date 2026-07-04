@@ -212,8 +212,17 @@ func (t *Thing[T]) byIDInternal(ctx context.Context, id int64, dest *T) error {
 
 type sqlExecutor interface {
 	Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error
+	Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error
 	Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error)
 }
+
+type insertResult struct {
+	lastInsertID int64
+	rowsAffected int64
+}
+
+func (r insertResult) LastInsertId() (int64, error) { return r.lastInsertID, nil }
+func (r insertResult) RowsAffected() (int64, error) { return r.rowsAffected, nil }
 
 type saveMutation[T Model] struct {
 	value         T
@@ -331,8 +340,21 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 		query = t.db.Builder().BuildInsertSQL(t.info.TableName, colsToInsert)
 		args = vals
 
-		// Execute the INSERT query
-		result, err = executor.Exec(ctx, query, args...)
+		if t.db.DialectName() == "postgres" {
+			var returnedIDs []int64
+			returningQuery := fmt.Sprintf("%s RETURNING \"%s\"", query, t.info.PkName)
+			err = executor.Select(ctx, &returnedIDs, returningQuery, args...)
+			if err == nil {
+				if len(returnedIDs) != 1 {
+					err = fmt.Errorf("insert returned %d ids", len(returnedIDs))
+				} else {
+					result = insertResult{lastInsertID: returnedIDs[0], rowsAffected: 1}
+				}
+			}
+		} else {
+			// Execute the INSERT query
+			result, err = executor.Exec(ctx, query, args...)
+		}
 	} else {
 		// --- UPDATE Path ---
 		// Fetch the original record to compare against (优先查缓存)
@@ -345,13 +367,13 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 		if err != nil {
 			// If not found, use a non-nil zero value pointer for original
 			original = utils.NewPtr[T]()
-			changedFields, err = utils.FindChangedFieldsSimple(&original, utils.ToPtr(value), t.info) // Use utils package
+			changedFields, err = schema.FindChangedFieldsSimple(&original, utils.ToPtr(value), t.info)
 			if err != nil {
 				return mutation, fmt.Errorf("failed to find changed fields: %w", err)
 			}
 			// Proceed with update as if all fields changed (or skip, depending on policy)
 		} else {
-			changedFields, err = utils.FindChangedFieldsSimple(&original, utils.ToPtr(value), t.info) // Use utils package
+			changedFields, err = schema.FindChangedFieldsSimple(&original, utils.ToPtr(value), t.info)
 			if err != nil {
 				return mutation, fmt.Errorf("failed to find changed fields: %w", err)
 			}

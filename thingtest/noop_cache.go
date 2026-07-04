@@ -3,6 +3,7 @@ package thingtest
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/burugo/thing"
@@ -55,6 +56,13 @@ func (noOpCache) GetCacheStats(ctx context.Context) thing.CacheStats {
 
 func (noOpCache) MGetModel(ctx context.Context, keys []string, dests []interface{}) []error {
 	errs := make([]error, len(keys))
+	if len(keys) != len(dests) {
+		err := fmt.Errorf("mget model: keys and dests length mismatch: %d keys, %d dests", len(keys), len(dests))
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
 	for i := range keys {
 		errs[i] = common.ErrNotFound
 	}

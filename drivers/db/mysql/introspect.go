@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	driversSchema "github.com/burugo/thing/drivers/schema"
@@ -73,21 +74,26 @@ func (mi *MySQLIntrospector) GetTableInfo(ctx context.Context, tableName string)
 	}
 
 	// 2. 获取索引信息
-	idxRows, err := mi.DB.QueryContext(ctx, "SELECT INDEX_NAME, Non_unique, Column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ?", tableName)
+	idxRows, err := mi.DB.QueryContext(ctx, "SELECT INDEX_NAME, Non_unique, Column_name, SEQ_IN_INDEX FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? ORDER BY INDEX_NAME, SEQ_IN_INDEX", tableName)
 	if err != nil {
 		return nil, fmt.Errorf("SHOW INDEX failed: %w", err)
 	}
 	defer idxRows.Close()
 
+	type indexColumn struct {
+		name string
+		seq  int
+	}
 	idxMap := make(map[string]struct {
 		unique  bool
-		columns []string
+		columns []indexColumn
 	})
 	for idxRows.Next() {
 		var keyName string
 		var nonUnique int
 		var colName string
-		if err := idxRows.Scan(&keyName, &nonUnique, &colName); err != nil {
+		var seqInIndex int
+		if err := idxRows.Scan(&keyName, &nonUnique, &colName, &seqInIndex); err != nil {
 			return nil, fmt.Errorf("scan SHOW INDEX: %w", err)
 		}
 		if keyName == "" || colName == "" {
@@ -96,7 +102,7 @@ func (mi *MySQLIntrospector) GetTableInfo(ctx context.Context, tableName string)
 		uniq := nonUnique == 0
 		ent := idxMap[keyName]
 		ent.unique = uniq
-		ent.columns = append(ent.columns, colName)
+		ent.columns = append(ent.columns, indexColumn{name: colName, seq: seqInIndex})
 		idxMap[keyName] = ent
 	}
 	if err := idxRows.Err(); err != nil {
@@ -109,9 +115,16 @@ func (mi *MySQLIntrospector) GetTableInfo(ctx context.Context, tableName string)
 		if name == "PRIMARY" {
 			continue
 		}
+		sort.SliceStable(ent.columns, func(i, j int) bool {
+			return ent.columns[i].seq < ent.columns[j].seq
+		})
+		columns := make([]string, len(ent.columns))
+		for i, col := range ent.columns {
+			columns[i] = col.name
+		}
 		indexes = append(indexes, driversSchema.IndexInfo{
 			Name:    name,
-			Columns: ent.columns,
+			Columns: columns,
 			Unique:  ent.unique,
 		})
 	}

@@ -216,6 +216,9 @@ func fieldEqualsArg(fieldVal reflect.Value, argValue interface{}) bool {
 func compareValues(modelVal, argVal interface{}, operator string) (bool, error) {
 	// Dereference pointers to get actual values
 	mVal := reflect.ValueOf(modelVal)
+	if !mVal.IsValid() {
+		return false, errors.New("cannot compare a nil model value")
+	}
 	if mVal.Kind() == reflect.Pointer {
 		if mVal.IsNil() {
 			return false, errors.New("cannot compare a nil model value")
@@ -224,6 +227,9 @@ func compareValues(modelVal, argVal interface{}, operator string) (bool, error) 
 	}
 
 	aVal := reflect.ValueOf(argVal)
+	if !aVal.IsValid() {
+		return false, errors.New("cannot compare against a nil argument value")
+	}
 	if aVal.Kind() == reflect.Pointer {
 		if aVal.IsNil() {
 			return false, errors.New("cannot compare against a nil argument value")

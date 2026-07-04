@@ -224,6 +224,13 @@ func (c *client) GetModel(ctx context.Context, key string, dest interface{}) err
 func (c *client) MGetModel(ctx context.Context, keys []string, dests []interface{}) []error {
 	c.incrementCounter("MGetModel")
 	errs := make([]error, len(keys))
+	if len(keys) != len(dests) {
+		err := fmt.Errorf("mget model: keys and dests length mismatch: %d keys, %d dests", len(keys), len(dests))
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
 	if len(keys) == 0 {
 		return errs
 	}

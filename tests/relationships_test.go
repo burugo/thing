@@ -318,6 +318,55 @@ func TestThing_Query_Preload_ManyToMany(t *testing.T) {
 	assert.True(t, course2StudentNames["Bob"])
 }
 
+func TestThing_Query_Preload_ManyToMany_CacheHitKeepsRelations(t *testing.T) {
+	db, mockcache, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	require.NoError(t, thing.Configure(db, mockcache), "thing.Configure should not fail")
+
+	studentThing, err := thing.New[*Student](db, mockcache)
+	require.NoError(t, err)
+	courseThing, err := thing.New[*Course](db, mockcache)
+	require.NoError(t, err)
+	studentCourseThing, err := thing.New[*StudentCourse](db, mockcache)
+	require.NoError(t, err)
+
+	require.NoError(t, thing.AutoMigrate(&Student{}, &Course{}, &StudentCourse{}))
+
+	student := &Student{Name: "Cache Hit Student"}
+	require.NoError(t, studentThing.Save(student))
+	course1 := &Course{Title: "Cache Math"}
+	course2 := &Course{Title: "Cache History"}
+	require.NoError(t, courseThing.Save(course1))
+	require.NoError(t, courseThing.Save(course2))
+	require.NoError(t, studentCourseThing.Save(&StudentCourse{StudentID: student.ID, CourseID: course1.ID}))
+	require.NoError(t, studentCourseThing.Save(&StudentCourse{StudentID: student.ID, CourseID: course2.ID}))
+
+	params := thing.QueryParams{
+		Where:    "id = ?",
+		Args:     []interface{}{student.ID},
+		Preloads: []string{"Courses"},
+	}
+
+	first, err := studentThing.Query(params).Fetch(0, 1)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.ElementsMatch(t, []string{"Cache Math", "Cache History"}, courseTitles(first[0].Courses))
+
+	second, err := studentThing.Query(params).Fetch(0, 1)
+	require.NoError(t, err)
+	require.Len(t, second, 1)
+	require.ElementsMatch(t, []string{"Cache Math", "Cache History"}, courseTitles(second[0].Courses))
+}
+
+func courseTitles(courses []*Course) []string {
+	titles := make([]string, 0, len(courses))
+	for _, course := range courses {
+		titles = append(titles, course.Title)
+	}
+	return titles
+}
+
 func TestThing_Load_ManyToMany(t *testing.T) {
 	db, mockcache, cleanup := setupTestDB(t)
 	defer cleanup()

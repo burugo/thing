@@ -401,6 +401,7 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 	// 4b. Loop until we have enough IDs or no more results, with max iteration protection
 	const maxIterations = 20 // Prevent excessive looping when many records are soft-deleted
 	iterationCount := 0
+	scanComplete := false
 
 	for len(validIDs) < cacheListCountLimit {
 		iterationCount++
@@ -418,6 +419,7 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 
 		// If no more IDs, break
 		if len(batchIDs) == 0 {
+			scanComplete = true
 			break
 		}
 
@@ -461,8 +463,13 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 
 		// If this batch returned fewer than expected, no more results
 		if len(batchIDs) < batchSize {
+			scanComplete = true
 			break
 		}
+	}
+
+	if !scanComplete && len(validIDs) < cacheListCountLimit {
+		return validIDs, nil
 	}
 
 	// 5. Handle filtered DB results and cache appropriately

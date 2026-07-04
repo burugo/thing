@@ -27,17 +27,6 @@ func (om *OrderedMap) Set(key string, value interface{}) {
 	om.values[key] = value
 }
 
-// Get retrieves the value for a key.
-func (om *OrderedMap) Get(key string) (interface{}, bool) {
-	v, ok := om.values[key]
-	return v, ok
-}
-
-// Keys returns the keys in insertion order.
-func (om *OrderedMap) Keys() []string {
-	return append([]string(nil), om.keys...)
-}
-
 // MarshalJSON implements json.Marshaler, outputting keys in order.
 func (om *OrderedMap) MarshalJSON() ([]byte, error) {
 	buf := []byte{'{'}
