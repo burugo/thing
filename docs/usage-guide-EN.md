@@ -27,6 +27,8 @@ if err != nil {
 }
 ```
 
+Driver constructors return the public `thing.DBAdapter` interface. Keep code typed against that interface instead of driver-specific concrete adapter or transaction structs.
+
 MySQL and PostgreSQL use their corresponding drivers:
 
 ```go
@@ -36,7 +38,7 @@ MySQL and PostgreSQL use their corresponding drivers:
 
 ### Configure Cache
 
-When the second argument to `thing.New` or `thing.Configure` is `nil`, Thing uses the built-in in-memory cache. For production or multi-instance deployments, Redis is usually the better choice.
+When the cache argument to `thing.New`, `thing.Configure`, or `thing.ConfigureWithConfig` is `nil`, Thing uses the built-in in-memory cache. For production or multi-instance deployments, Redis is usually the better choice.
 
 ```go
 import (
@@ -45,7 +47,10 @@ import (
 )
 
 rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-cacheClient := redisCache.NewClient(rdb)
+cacheClient, err := redisCache.NewClient(rdb, nil)
+if err != nil {
+	log.Fatal(err)
+}
 ```
 
 ### Create A Model Entry
@@ -68,6 +73,33 @@ if err := thing.Configure(db, cacheClient); err != nil {
 
 users, err := thing.Use[*User]()
 ```
+
+`ConfigureWithConfig` is useful when you want to configure cache TTL or logging in one place:
+
+```go
+if err := thing.ConfigureWithConfig(thing.Config{
+	DB:       db,
+	Cache:    cacheClient, // nil means built-in local cache
+	TTL:      8 * time.Hour,
+	LogLevel: thing.LogWarn,
+}); err != nil {
+	log.Fatal(err)
+}
+```
+
+### Logging
+
+Thing logs through its own logger, not the process-wide standard logger. The default level is warning-oriented. SQL statements are emitted only at `thing.LogDebug`; argument values are not logged, only `arg_count`, and SQLite DSNs are not printed.
+
+```go
+thing.SetLogLevel(thing.LogDebug)
+thing.SetLogOutput(os.Stdout)
+
+// Or provide a custom logger implementing Printf(format string, args ...interface{}).
+thing.SetLogger(log.New(os.Stdout, "thing ", log.LstdFlags))
+```
+
+Use `thing.LogSilent` to disable Thing logs, or pass `nil` to `SetLogger` / `SetLogOutput`.
 
 ## Model Definition
 
@@ -104,6 +136,16 @@ type Account struct {
 }
 ```
 
+Programmatic indexes are declared by implementing `thing.IndexProvider`. `thing.Index` is the public index metadata type:
+
+```go
+func (Account) Indexes() []thing.Index {
+	return []thing.Index{
+		{Name: "idx_active_tenant", Columns: []string{"tenant_id"}, Where: "deleted = false"},
+	}
+}
+```
+
 ## Migration
 
 `AutoMigrate` uses the package-level DB configuration, so call `thing.Configure` first:
@@ -125,6 +167,19 @@ if err := thing.AutoMigrate(&User{}, &Post{}); err != nil {
 	log.Fatal(err)
 }
 ```
+
+By default, `AutoMigrate` does not execute `DROP COLUMN` statements unless the package-level `thing.AllowDropColumn` is set. For per-call control and explicit cancellation, use `AutoMigrateWithOptions`:
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+
+err := thing.AutoMigrateWithOptions(ctx, thing.AutoMigrateOptions{
+	AllowDropColumn: false,
+}, &User{}, &Post{})
+```
+
+Pass a non-nil context. SQLite type changes that require table rebuilds are emitted as manual migration comments rather than unsafe `ALTER COLUMN TYPE` SQL.
 
 ## Basic CRUD
 
@@ -206,6 +261,7 @@ Use `github.com/burugo/thing/thingtest` for cache test doubles:
 
 - `thingtest.NewNoOpCache()` disables caching intentionally: reads always return `common.ErrNotFound`, writes are no-ops, and locks are always acquired.
 - `thingtest.NewMockCache()` stores values in memory and exposes counters via `Counters` / `CounterSnapshot()` plus `Reset()` / `ResetCounters()` for assertions.
+- `thingtest.ResetListeners()` clears lifecycle listeners between tests. The root package does not expose a listener reset helper.
 
 Prefer the built-in local cache for integration tests when you want production-like cache coverage; use `thingtest.MockCache` when tests need deterministic cache assertions.
 
@@ -588,32 +644,44 @@ Common events:
 
 Returning an error from a `Before*` hook aborts the operation.
 
+Tests that register listeners should call `thingtest.ResetListeners()` in cleanup to avoid leaking hooks across test cases.
+
 ## Raw SQL
 
-For complex SQL, use the adapter from a `Thing` instance:
+For complex read-only SQL, keep and reuse the `thing.DBAdapter` value you created during configuration:
 
 ```go
-db := users.DBAdapter()
-
-_, err := db.Exec(ctx, "UPDATE users SET status = ? WHERE id = ?", "active", id)
-
 var stats struct {
 	Total int64 `db:"total"`
 }
 err = db.Get(ctx, &stats, "SELECT COUNT(*) AS total FROM users")
 ```
 
-You can also access the underlying `*sql.DB`:
+You can also access the underlying `*sql.DB` from a model entry:
 
 ```go
 sqlDB := users.DB()
 ```
 
+For raw SQL writes, prefer `thing.Transaction`, `tx.Exec`, and `tx.Touch` so cache invalidation happens after commit:
+
+```go
+err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
+	if _, err := tx.Exec("UPDATE users SET status = ? WHERE id = ?", "active", id); err != nil {
+		return err
+	}
+	tx.Touch("users")
+	return nil
+})
+```
+
+If a raw write must happen outside `thing.Transaction`, call `thing.InvalidateTableCaches(ctx, "table_name")` after the write. `Thing[T].InvalidateQueryCaches(ctx)` is narrower and only removes registered list/count query cache entries for that model's table.
+
 Guidelines:
 
 - High-frequency business reads should prefer `Query`, `ByID`, and `ByIDs`.
 - Reporting, aggregation, and one-off background jobs can use raw SQL.
-- After raw SQL writes, call `InvalidateQueryCaches(ctx)` on the affected model when cached list/count queries for that table may now be stale.
+- Raw SQL writes must explicitly declare their affected tables with `tx.Touch` or by calling table-level invalidation.
 
 ## Cache Monitoring
 
@@ -642,5 +710,6 @@ When an endpoint has low cache hit rate, check:
 | List total | `Count()` with the same conditions |
 | Related list | Query the relation table for IDs, then query the main model with `id IN (?)` |
 | Load related models | `Preload` |
-| Reporting / aggregation / one-off JOIN | Raw SQL |
+| Reporting / aggregation / one-off JOIN read | Raw SQL through your `thing.DBAdapter` or `*sql.DB` |
+| Raw SQL write | `thing.Transaction` + `tx.Exec` + `tx.Touch` |
 | High-frequency business reads | Avoid raw `SELECT *`; return to the Thing cache path |

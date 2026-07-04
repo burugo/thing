@@ -27,6 +27,8 @@ if err != nil {
 }
 ```
 
+驱动构造器返回公开的 `thing.DBAdapter` 接口。业务代码应依赖这个接口，而不是依赖各驱动的具体 adapter 或 transaction 结构体。
+
 MySQL 和 PostgreSQL 使用对应 driver：
 
 ```go
@@ -36,7 +38,7 @@ MySQL 和 PostgreSQL 使用对应 driver：
 
 ### 配置缓存
 
-`thing.New` 的第二个参数传 `nil` 时使用内存缓存。生产或多实例部署通常使用 Redis。
+`thing.New`、`thing.Configure` 或 `thing.ConfigureWithConfig` 的 cache 参数传 `nil` 时，Thing 会使用内置内存缓存。生产或多实例部署通常使用 Redis。
 
 ```go
 import (
@@ -45,7 +47,10 @@ import (
 )
 
 rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-cacheClient := redisCache.NewClient(rdb)
+cacheClient, err := redisCache.NewClient(rdb, nil)
+if err != nil {
+	log.Fatal(err)
+}
 ```
 
 ### 创建模型入口
@@ -68,6 +73,33 @@ if err := thing.Configure(db, cacheClient); err != nil {
 
 users, err := thing.Use[*User]()
 ```
+
+如果希望集中配置缓存 TTL 或日志，可以使用 `ConfigureWithConfig`：
+
+```go
+if err := thing.ConfigureWithConfig(thing.Config{
+	DB:       db,
+	Cache:    cacheClient, // nil 表示使用内置 local cache
+	TTL:      8 * time.Hour,
+	LogLevel: thing.LogWarn,
+}); err != nil {
+	log.Fatal(err)
+}
+```
+
+### 日志
+
+Thing 使用自己的 logger，不直接依赖进程级标准 logger。默认级别偏向 warning。SQL 语句只会在 `thing.LogDebug` 下输出；参数值不会被打印，只显示 `arg_count`，SQLite DSN 也不会被打印。
+
+```go
+thing.SetLogLevel(thing.LogDebug)
+thing.SetLogOutput(os.Stdout)
+
+// 也可以传入实现 Printf(format string, args ...interface{}) 的自定义 logger。
+thing.SetLogger(log.New(os.Stdout, "thing ", log.LstdFlags))
+```
+
+使用 `thing.LogSilent` 可关闭 Thing 日志；也可以向 `SetLogger` / `SetLogOutput` 传 `nil`。
 
 ## 模型定义
 
@@ -104,6 +136,16 @@ type Account struct {
 }
 ```
 
+程序化索引通过实现 `thing.IndexProvider` 声明。`thing.Index` 是公开的索引元数据类型：
+
+```go
+func (Account) Indexes() []thing.Index {
+	return []thing.Index{
+		{Name: "idx_active_tenant", Columns: []string{"tenant_id"}, Where: "deleted = false"},
+	}
+}
+```
+
 ## Migration
 
 `AutoMigrate` 使用全局 DB 配置，因此先调用 `thing.Configure`：
@@ -125,6 +167,19 @@ if err := thing.AutoMigrate(&User{}, &Post{}); err != nil {
 	log.Fatal(err)
 }
 ```
+
+默认情况下，`AutoMigrate` 不会执行 `DROP COLUMN`，除非设置包级变量 `thing.AllowDropColumn`。如果需要每次调用单独控制，或需要显式 context 取消，请使用 `AutoMigrateWithOptions`：
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+
+err := thing.AutoMigrateWithOptions(ctx, thing.AutoMigrateOptions{
+	AllowDropColumn: false,
+}, &User{}, &Post{})
+```
+
+`ctx` 不能为 nil。SQLite 类型变更如果需要重建表，Thing 会生成手工迁移注释，而不是生成不安全的 `ALTER COLUMN TYPE` SQL。
 
 ## 基础 CRUD
 
@@ -206,6 +261,7 @@ V1 不支持嵌套 `Transaction`。事务内读取会绕过缓存并使用事务
 
 - `thingtest.NewNoOpCache()` 用于明确禁用缓存：所有读返回 `common.ErrNotFound`，写入是 no-op，锁总是获取成功。
 - `thingtest.NewMockCache()` 是带真实内存存储和计数器的 mock，可通过 `Counters` / `CounterSnapshot()`、`Reset()` / `ResetCounters()` 做断言。
+- `thingtest.ResetListeners()` 用于在测试之间清空生命周期监听器。root 包不再暴露 listener reset helper。
 
 需要生产级缓存路径覆盖时优先用内置 local cache；需要稳定断言缓存调用时使用 `thingtest.MockCache`。
 
@@ -573,32 +629,44 @@ thing.RegisterListener(thing.EventTypeBeforeSave, func(ctx context.Context, even
 
 `Before*` hook 返回错误会中止对应操作。
 
+注册 listener 的测试应在 cleanup 中调用 `thingtest.ResetListeners()`，避免 hook 泄漏到其他测试用例。
+
 ## Raw SQL
 
-需要复杂 SQL 时可以从 `Thing` 实例拿到 adapter：
+复杂只读 SQL 可以复用初始化时创建的 `thing.DBAdapter`：
 
 ```go
-db := users.DBAdapter()
-
-_, err := db.Exec(ctx, "UPDATE users SET status = ? WHERE id = ?", "active", id)
-
 var stats struct {
 	Total int64 `db:"total"`
 }
 err = db.Get(ctx, &stats, "SELECT COUNT(*) AS total FROM users")
 ```
 
-也可以拿到底层 `*sql.DB`：
+也可以从模型入口拿到底层 `*sql.DB`：
 
 ```go
 sqlDB := users.DB()
 ```
 
+raw SQL 写入优先使用 `thing.Transaction`、`tx.Exec` 和 `tx.Touch`，这样缓存失效会在事务提交后执行：
+
+```go
+err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
+	if _, err := tx.Exec("UPDATE users SET status = ? WHERE id = ?", "active", id); err != nil {
+		return err
+	}
+	tx.Touch("users")
+	return nil
+})
+```
+
+如果 raw 写入必须在 `thing.Transaction` 外执行，写入后调用 `thing.InvalidateTableCaches(ctx, "table_name")`。`Thing[T].InvalidateQueryCaches(ctx)` 范围更窄，只删除该模型表已注册的 list/count query cache。
+
 建议：
 
 - 业务高频读优先走 Thing 的 `Query` / `ByID` / `ByIDs`。
 - 报表、聚合、一次性后台任务可以走 raw SQL。
-- raw SQL 写入后，如果该表相关的缓存列表或计数可能变脏，对受影响的模型调用 `InvalidateQueryCaches(ctx)`。
+- raw SQL 写入必须通过 `tx.Touch` 或表级失效显式声明受影响的表。
 
 ## 监控缓存
 
@@ -627,5 +695,6 @@ stats, err := cacheClient.GetCacheStats(ctx)
 | 列表总数 | 同一组条件上的 `Count()` |
 | 关联列表 | 先查关联表得到 ID，再 `id IN (?)` 查主模型 |
 | 加载关系对象 | `Preload` |
-| 报表/聚合/一次性 JOIN | raw SQL |
+| 报表/聚合/一次性 JOIN 读取 | 通过 `thing.DBAdapter` 或 `*sql.DB` 执行 raw SQL |
+| raw SQL 写入 | `thing.Transaction` + `tx.Exec` + `tx.Touch` |
 | 高频业务读 | 避免 raw `SELECT *`，回到 Thing 缓存路径 |
