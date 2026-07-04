@@ -55,7 +55,7 @@ func NormalizeValue(value interface{}) interface{} {
 // NewPtr returns a non-nil, zero-initialized value of type T (where T is a pointer type).
 func NewPtr[T any]() T {
 	modelType := reflect.TypeOf((*T)(nil)).Elem()
-	if modelType.Kind() == reflect.Ptr {
+	if modelType.Kind() == reflect.Pointer {
 		return reflect.New(modelType.Elem()).Interface().(T)
 	}
 	return reflect.New(modelType).Interface().(T)
@@ -108,7 +108,7 @@ func registerNamedType(t reflect.Type) {
 
 	// Register both the value and pointer versions
 	safeGobRegister(reflect.New(t).Elem().Interface())
-	if t.Kind() != reflect.Ptr {
+	if t.Kind() != reflect.Pointer {
 		safeGobRegister(reflect.New(t).Interface()) // pointer version
 	}
 }
@@ -124,7 +124,7 @@ func registerFieldTypeRecursive(ft reflect.Type) {
 	registerNamedType(ft)
 
 	// Dereference pointer types
-	for ft.Kind() == reflect.Ptr {
+	for ft.Kind() == reflect.Pointer {
 		ft = ft.Elem()
 		// Register the dereferenced type as well if it's named
 		registerNamedType(ft)
@@ -162,7 +162,7 @@ func RegisterTypeRecursive(t reflect.Type) {
 	registerNamedType(t)
 
 	// Dereference pointer for field processing
-	for t.Kind() == reflect.Ptr {
+	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 

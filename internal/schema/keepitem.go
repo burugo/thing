@@ -31,7 +31,7 @@ func hasCustomMethod(modelType reflect.Type, methodName string) bool {
 	if modelType == nil {
 		return false
 	}
-	if modelType.Kind() == reflect.Ptr {
+	if modelType.Kind() == reflect.Pointer {
 		modelType = modelType.Elem()
 	}
 

@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"     // For placeholder logging
-	"reflect" // Added for parsing env var
+	"reflect"
 
+	log "github.com/burugo/thing/internal/logging"
 	"github.com/burugo/thing/internal/schema"
 	"github.com/burugo/thing/internal/sqlbuilder"
 	"github.com/burugo/thing/internal/utils"
@@ -49,18 +49,13 @@ func New[T Model](db DBAdapter, cache CacheClient) (*Thing[T], error) {
 		cache = DefaultLocalCache
 	}
 	modelType := reflect.TypeOf((*T)(nil)).Elem()
-	// --- Automatically register types with gob ---
 	utils.RegisterTypeRecursive(modelType)
-	// --- END ---
-	// log.Printf("DEBUG: New[T] - Getting model info for type: %s", modelType.Name())
 	info, err := schema.GetCachedModelInfo(modelType)
 	if err != nil {
-		// log.Printf("DEBUG: New[T] - Error getting model info: %v", err)
 		return nil, fmt.Errorf("failed to get model info for type %s: %w", modelType.Name(), err)
 	}
-	// log.Printf("DEBUG: New[T] - Got model info: %+v", info)
 	if info.TableName == "" {
-		log.Printf("Warning: Could not determine table name for type %s during New. Relying on instance method?", modelType.Name())
+		log.Warnf("could not determine table name for type %s during New", modelType.Name())
 	}
 	if info.HasCustomKeepItem && !info.HasCustomKeepItemFields {
 		return nil, fmt.Errorf(
@@ -96,7 +91,7 @@ func Use[T Model]() (*Thing[T], error) {
 // This is used to set the context for a specific chain of operations.
 func (t *Thing[T]) WithContext(ctx context.Context) *Thing[T] { // Returns *Thing
 	if ctx == nil {
-		log.Println("Warning: nil context passed to WithContext, using context.Background()")
+		log.Warnf("nil context passed to WithContext, using context.Background")
 		ctx = context.Background()
 	}
 	// Create a shallow copy and replace the context
@@ -105,14 +100,11 @@ func (t *Thing[T]) WithContext(ctx context.Context) *Thing[T] { // Returns *Thin
 	return &newThing   // Return pointer to the copy
 }
 
-// Cache returns the underlying CacheClient associated with this Thing instance.
+// Cache returns the globally configured CacheClient.
 func Cache() CacheClient {
+	configMutex.RLock()
+	defer configMutex.RUnlock()
 	return globalCache
-}
-
-// GlobalDB returns the global DBAdapter (for internal use, e.g., AutoMigrate)
-func GlobalDB() DBAdapter {
-	return globalDB
 }
 
 // DB returns the underlying *sql.DB for advanced/raw SQL use cases.

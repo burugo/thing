@@ -13,7 +13,7 @@ func AutoMigrateWithDialect(dialect string, models ...interface{}) ([]string, er
 	var sqls []string
 	for _, m := range models {
 		t := reflect.TypeOf(m)
-		if t.Kind() == reflect.Ptr {
+		if t.Kind() == reflect.Pointer {
 			t = t.Elem()
 		}
 		// 这里只能用反射/tag 解析生成 SQL，不能依赖 thing.ModelInfo

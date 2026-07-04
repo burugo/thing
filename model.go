@@ -77,10 +77,10 @@ func getBaseModelPtr(value interface{}) *BaseModel {
 		return nil
 	}
 	val := reflect.ValueOf(value)
-	if val.Kind() == reflect.Ptr && val.IsNil() {
+	if val.Kind() == reflect.Pointer && val.IsNil() {
 		return nil
 	}
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 	if val.Kind() == reflect.Struct {
@@ -113,7 +113,7 @@ func setCreatedAtTimestamp(value interface{}, t time.Time) {
 	}
 	// Fallback for structs not embedding BaseModel but having CreatedAt
 	val := reflect.ValueOf(value)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 	if val.Kind() == reflect.Struct {
@@ -132,7 +132,7 @@ func setUpdatedAtTimestamp(value interface{}, t time.Time) {
 	}
 	// Fallback for structs not embedding BaseModel but having UpdatedAt
 	val := reflect.ValueOf(value)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 	if val.Kind() == reflect.Struct {

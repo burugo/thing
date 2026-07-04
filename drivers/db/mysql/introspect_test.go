@@ -92,7 +92,7 @@ func TestGetTableInfoOrdersCompositeIndexColumnsBySequence(t *testing.T) {
 	}
 	defer db.Close()
 
-	info, err := (&MySQLIntrospector{DB: db}).GetTableInfo(context.Background(), "widgets")
+	info, err := (&introspector{DB: db}).GetTableInfo(context.Background(), "widgets")
 	if err != nil {
 		t.Fatalf("GetTableInfo returned error: %v", err)
 	}

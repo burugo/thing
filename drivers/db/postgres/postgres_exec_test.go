@@ -89,7 +89,7 @@ func (r *captureRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-func newCaptureAdapter(t *testing.T) (*Adapter, *captureState, func()) {
+func newCaptureAdapter(t *testing.T) (*adapter, *captureState, func()) {
 	t.Helper()
 	state := &captureState{}
 	driverName := fmt.Sprintf("thing_postgres_capture_%d", captureDriverSeq.Add(1))
@@ -98,7 +98,7 @@ func newCaptureAdapter(t *testing.T) (*Adapter, *captureState, func()) {
 	if err != nil {
 		t.Fatalf("open capture db: %v", err)
 	}
-	adapter := &Adapter{db: db, builder: thing.NewSQLBuilder(Dialector{})}
+	adapter := &adapter{db: db, builder: thing.NewSQLBuilder(Dialector{})}
 	return adapter, state, func() { _ = db.Close() }
 }
 

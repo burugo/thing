@@ -29,7 +29,7 @@ func NewSQLBuilder(dialect Dialector) *SQLBuilder {
 // BuildSelectSQL constructs a basic SELECT statement for all columns defined in ModelInfo.
 func (b *SQLBuilder) BuildSelectSQL(tableName string, columns []string) string {
 	if tableName == "" || len(columns) == 0 {
-		log.Printf("Error: BuildSelectSQL called with incomplete info: TableName='%s', Columns=%d", tableName, len(columns))
+		log.Errorf("BuildSelectSQL called with incomplete info: TableName='%s', Columns=%d", tableName, len(columns))
 		return ""
 	}
 	quotedColumns := make([]string, len(columns))
@@ -44,10 +44,10 @@ func (b *SQLBuilder) BuildSelectSQL(tableName string, columns []string) string {
 func (b *SQLBuilder) BuildSelectIDsSQL(tableName string, pkName string, where string, args []interface{}, order string) (string, []interface{}) {
 	var query strings.Builder
 	if tableName == "" || pkName == "" {
-		log.Printf("Error: BuildSelectIDsSQL called with incomplete info: TableName='%s', PkName='%s'", tableName, pkName)
+		log.Errorf("BuildSelectIDsSQL called with incomplete info: TableName='%s', PkName='%s'", tableName, pkName)
 		return "", nil
 	}
-	query.WriteString(fmt.Sprintf("SELECT %s FROM %s", b.Dialect.Quote(pkName), b.Dialect.Quote(tableName)))
+	fmt.Fprintf(&query, "SELECT %s FROM %s", b.Dialect.Quote(pkName), b.Dialect.Quote(tableName))
 
 	if where != "" {
 		expandedWhere, expandedArgs := b.ExpandInClauses(where, args)
@@ -97,7 +97,7 @@ func ExpandInClauses(_ Dialector, where string, args []interface{}) (string, []i
 			wordStart := wordEnd - 1
 			if wordStart >= 0 && strings.EqualFold(where[wordStart:wordEnd+1], "IN") {
 				beforeWord := wordStart - 1
-				inClause = beforeWord < 0 || !(where[beforeWord] == '_' || where[beforeWord] >= '0' && where[beforeWord] <= '9' || where[beforeWord] >= 'A' && where[beforeWord] <= 'Z' || where[beforeWord] >= 'a' && where[beforeWord] <= 'z')
+				inClause = beforeWord < 0 || (where[beforeWord] != '_' && (where[beforeWord] < '0' || where[beforeWord] > '9') && (where[beforeWord] < 'A' || where[beforeWord] > 'Z') && (where[beforeWord] < 'a' || where[beforeWord] > 'z'))
 			}
 		}
 
@@ -133,7 +133,7 @@ func ExpandInClauses(_ Dialector, where string, args []interface{}) (string, []i
 // BuildInsertSQL constructs an INSERT statement for the given table and columns.
 func (b *SQLBuilder) BuildInsertSQL(tableName string, columns []string) string {
 	if tableName == "" || len(columns) == 0 {
-		log.Printf("Error: BuildInsertSQL called with incomplete info: TableName='%s', Columns=%d", tableName, len(columns))
+		log.Errorf("BuildInsertSQL called with incomplete info: TableName='%s', Columns=%d", tableName, len(columns))
 		return ""
 	}
 	quotedCols := make([]string, len(columns))
@@ -148,7 +148,7 @@ func (b *SQLBuilder) BuildInsertSQL(tableName string, columns []string) string {
 // BuildUpdateSQL constructs an UPDATE statement for the given table, set clauses, and primary key.
 func (b *SQLBuilder) BuildUpdateSQL(tableName string, setClauses []string, pkName string) string {
 	if tableName == "" || len(setClauses) == 0 || pkName == "" {
-		log.Printf("Error: BuildUpdateSQL called with incomplete info: TableName='%s', SetClauses=%d, PkName='%s'", tableName, len(setClauses), pkName)
+		log.Errorf("BuildUpdateSQL called with incomplete info: TableName='%s', SetClauses=%d, PkName='%s'", tableName, len(setClauses), pkName)
 		return ""
 	}
 	// Generate set clauses with incrementing placeholders
@@ -169,7 +169,7 @@ func (b *SQLBuilder) BuildUpdateSQL(tableName string, setClauses []string, pkNam
 // BuildDeleteSQL constructs a DELETE statement for the given table and primary key.
 func (b *SQLBuilder) BuildDeleteSQL(tableName, pkName string) string {
 	if tableName == "" || pkName == "" {
-		log.Printf("Error: BuildDeleteSQL called with incomplete info: TableName='%s', PkName='%s'", tableName, pkName)
+		log.Errorf("BuildDeleteSQL called with incomplete info: TableName='%s', PkName='%s'", tableName, pkName)
 		return ""
 	}
 	return fmt.Sprintf("DELETE FROM %s WHERE %s = %s",
@@ -181,7 +181,7 @@ func (b *SQLBuilder) BuildDeleteSQL(tableName, pkName string) string {
 // BuildCountSQL constructs a SELECT COUNT(*) statement for the given table and optional WHERE clause.
 func (b *SQLBuilder) BuildCountSQL(tableName string, whereClause string) string {
 	if tableName == "" {
-		log.Printf("Error: BuildCountSQL called with incomplete info: TableName='%s'", tableName)
+		log.Errorf("BuildCountSQL called with incomplete info: TableName='%s'", tableName)
 		return ""
 	}
 	query := fmt.Sprintf("SELECT COUNT(*) FROM %s", b.Dialect.Quote(tableName))

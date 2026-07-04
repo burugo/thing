@@ -16,18 +16,18 @@ import (
 // parameterized table names, so this is a defense-in-depth measure.
 var validMySQLIdentifierRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
-// MySQLIntrospector implements schema.Introspector for MySQL.
-type MySQLIntrospector struct {
+// introspector implements schema.Introspector for MySQL.
+type introspector struct {
 	DB *sql.DB
 }
 
 // GetTableInfo introspects the given table and returns its schema info (MySQL).
-func (mi *MySQLIntrospector) GetTableInfo(ctx context.Context, tableName string) (*driversSchema.TableInfo, error) {
+func (mi *introspector) GetTableInfo(ctx context.Context, tableName string) (*driversSchema.TableInfo, error) {
 	if mi.DB == nil {
-		return nil, fmt.Errorf("MySQLIntrospector: DB is nil")
+		return nil, fmt.Errorf("mysql introspector: DB is nil")
 	}
 	if !validMySQLIdentifierRe.MatchString(tableName) {
-		return nil, fmt.Errorf("MySQLIntrospector: invalid table name %q", tableName)
+		return nil, fmt.Errorf("mysql introspector: invalid table name %q", tableName)
 	}
 
 	// 1. 获取字段信息

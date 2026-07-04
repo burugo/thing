@@ -15,10 +15,10 @@ func FindChangedFieldsSimple[T any](original, updated *T, info *ModelInfo) (map[
 	// Robust nil pointer checks
 	origVal := reflect.ValueOf(original)
 	updVal := reflect.ValueOf(updated)
-	if origVal.Kind() == reflect.Ptr && origVal.IsNil() {
+	if origVal.Kind() == reflect.Pointer && origVal.IsNil() {
 		return changed, errors.New("find changed fields: original is nil pointer")
 	}
-	if updVal.Kind() == reflect.Ptr && updVal.IsNil() {
+	if updVal.Kind() == reflect.Pointer && updVal.IsNil() {
 		return changed, errors.New("find changed fields: updated is nil pointer")
 	}
 
@@ -37,13 +37,13 @@ func FindChangedFieldsSimple[T any](original, updated *T, info *ModelInfo) (map[
 
 		oVal := originalVal
 		uVal := updatedVal
-		if oVal.Kind() == reflect.Ptr {
+		if oVal.Kind() == reflect.Pointer {
 			if oVal.IsNil() {
 				continue // Skip nil pointer fields
 			}
 			oVal = oVal.Elem()
 		}
-		if uVal.Kind() == reflect.Ptr {
+		if uVal.Kind() == reflect.Pointer {
 			if uVal.IsNil() {
 				continue // Skip nil pointer fields
 			}
@@ -52,11 +52,9 @@ func FindChangedFieldsSimple[T any](original, updated *T, info *ModelInfo) (map[
 
 		// *** Add robustness check for FieldByIndex ***
 		if oVal.Kind() != reflect.Struct || uVal.Kind() != reflect.Struct || len(fieldInfo.Index) == 0 {
-			// log.Printf("[WARN] diff.go: Skipping field %s due to invalid struct kind or empty Index. oKind=%v, uKind=%v, Index=%v", fieldInfo.DBColumn, oVal.Kind(), uVal.Kind(), fieldInfo.Index)
 			continue
 		}
 		if fieldInfo.Index[0] >= oVal.NumField() || fieldInfo.Index[0] >= uVal.NumField() {
-			// log.Printf("[WARN] diff.go: Skipping field %s due to Index[0] out of bounds. Index=%v, oNumFields=%d, uNumFields=%d", fieldInfo.DBColumn, fieldInfo.Index, oVal.NumField(), uVal.NumField())
 			continue
 		}
 
@@ -64,7 +62,7 @@ func FindChangedFieldsSimple[T any](original, updated *T, info *ModelInfo) (map[
 		uField := uVal.FieldByIndex(fieldInfo.Index)
 
 		if !oField.IsValid() || !uField.IsValid() {
-			log.Printf("Warning: Field %s (DB: %s) not valid during simple change detection", fieldInfo.GoName, fieldInfo.DBColumn)
+			log.Warnf("Field %s (DB: %s) not valid during simple change detection", fieldInfo.GoName, fieldInfo.DBColumn)
 			continue
 		}
 

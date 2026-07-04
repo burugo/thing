@@ -28,7 +28,6 @@ const (
 // fetchModelsByIDsInternal is the core logic for fetching models by their primary keys,
 // handling cache checks, database queries for misses, and caching results.
 // It requires the concrete modelType to instantiate objects and slices correctly.
-// REMOVED TTL arguments
 func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapter, modelInfo *schema.ModelInfo, modelType reflect.Type, ids []int64) (map[int64]reflect.Value, error) {
 	resultMap := make(map[int64]reflect.Value)
 	if len(ids) == 0 {
@@ -36,7 +35,7 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 	}
 
 	// Ensure modelType is a pointer type (e.g., *User)
-	if modelType.Kind() != reflect.Ptr {
+	if modelType.Kind() != reflect.Pointer {
 		return nil, fmt.Errorf("fetchModelsByIDsInternal: modelType must be a pointer to struct, got %s", modelType.Kind())
 	}
 
@@ -52,19 +51,24 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 			dests[i] = instanceVal.Addr().Interface()
 		}
 		errs := cache.MGetModel(ctx, keys, dests)
+		if len(errs) != len(ids) {
+			return nil, fmt.Errorf("cache MGetModel returned %d errors for %d ids", len(errs), len(ids))
+		}
 		for i, err := range errs {
+			//nolint:gosec // len(errs) == len(ids) is checked above.
+			id := ids[i]
 			switch {
 			case err == nil:
 				ptr := dests[i]
 				setNewRecordFlagIfBaseModel(ptr, false)
-				resultMap[ids[i]] = reflect.ValueOf(ptr)
+				resultMap[id] = reflect.ValueOf(ptr)
 			case errors.Is(err, common.ErrCacheNoneResult):
 				// NoneResult marker — handled, skip
 			case errors.Is(err, common.ErrNotFound):
-				missingIDs = append(missingIDs, ids[i])
+				missingIDs = append(missingIDs, id)
 			default:
-				log.Printf("WARN: Cache error during batch fetch for key %s: %v", keys[i], err)
-				missingIDs = append(missingIDs, ids[i])
+				log.Warnf("Cache error during batch fetch for key %s: %v", keys[i], err)
+				missingIDs = append(missingIDs, id)
 			}
 		}
 	} else {
@@ -114,7 +118,7 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 		err := db.Select(ctx, sliceVal.Addr().Interface(), query, args...)
 		if err != nil {
 			// Log error but continue processing potentially found results
-			log.Printf("Error fetching batch %v-%v for type %s: %v", i, end-1, modelInfo.TableName, err)
+			log.Errorf("fetching batch %v-%v for type %s: %v", i, end-1, modelInfo.TableName, err)
 			continue // Continue to next batch if any
 		}
 
@@ -124,13 +128,13 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 			modelPtr := modelVal.Addr().Interface() // *User
 			model, ok := modelPtr.(Model)
 			if !ok {
-				log.Printf("WARN: Fetched model of type %s does not implement Model interface, cannot get ID", modelInfo.TableName)
+				log.Warnf("Fetched model of type %s does not implement Model interface, cannot get ID", modelInfo.TableName)
 				continue
 			}
 
 			id := model.GetID()
 			if id == 0 {
-				log.Printf("WARN: Fetched model %s has zero ID", modelInfo.TableName)
+				log.Warnf("Fetched model %s has zero ID", modelInfo.TableName)
 				continue
 			}
 
@@ -141,8 +145,8 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 			if cache != nil {
 				cacheKey := generateCacheKey(modelInfo.TableName, id)
 				// Pass modelInfo.Fields which contains the list of Go field names
-				if errCache := cache.SetModel(ctx, cacheKey, modelPtr, modelInfo.Fields, getGlobalCacheTTL()); errCache != nil { // USE getGlobalCacheTTL()
-					log.Printf("WARN: Failed to cache model %s:%d after batch fetch: %v", modelInfo.TableName, id, errCache)
+				if errCache := cache.SetModel(ctx, cacheKey, modelPtr, modelInfo.Fields, getGlobalCacheTTL()); errCache != nil {
+					log.Warnf("Failed to cache model %s:%d after batch fetch: %v", modelInfo.TableName, id, errCache)
 				}
 			}
 			// Mark this ID as successfully fetched from DB in this batch
@@ -155,10 +159,10 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 				if !fetchedIDsInBatch[batchID] {
 					// This ID was queried but not returned by DB
 					cacheKey := generateCacheKey(modelInfo.TableName, batchID)
-					log.Printf("DEBUG DB NOT FOUND for %s (in batch %v). Caching NoneResult.", cacheKey, batchIDs)
-					errCacheSet := cache.Set(ctx, cacheKey, common.NoneResult, getGlobalCacheTTL()) // USE getGlobalCacheTTL()
+					log.Debugf("database did not return %s; caching NoneResult", cacheKey)
+					errCacheSet := cache.Set(ctx, cacheKey, common.NoneResult, getGlobalCacheTTL())
 					if errCacheSet != nil {
-						log.Printf("WARN: Failed to set NoneResult in cache for key %s: %v", cacheKey, errCacheSet)
+						log.Warnf("Failed to set NoneResult in cache for key %s: %v", cacheKey, errCacheSet)
 					}
 				}
 			}
@@ -261,12 +265,12 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 
 	valueReflect := reflect.ValueOf(value)
 	// Check if value can be nil before calling IsNil()
-	if valueReflect.Kind() == reflect.Ptr && valueReflect.IsNil() {
+	if valueReflect.Kind() == reflect.Pointer && valueReflect.IsNil() {
 		return mutation, errors.New("saveInternal: value (model pointer) is nil")
 	}
 
 	modelValue := reflect.ValueOf(value)
-	if modelValue.Kind() != reflect.Ptr || modelValue.IsNil() {
+	if modelValue.Kind() != reflect.Pointer || modelValue.IsNil() {
 		return mutation, errors.New("value must be a non-nil pointer")
 	}
 
@@ -313,7 +317,7 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 			// Get field value using reflection
 			fieldVal := modelValue.Elem().FieldByName(fieldName)
 			if !fieldVal.IsValid() {
-				log.Printf("WARN: Field %s not found in model during insert preparation", fieldName)
+				log.Warnf("Field %s not found in model during insert preparation", fieldName)
 				continue
 			}
 			colsToInsert = append(colsToInsert, colName)
@@ -419,7 +423,7 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 
 	// --- Handle DB Error ---
 	if err != nil {
-		log.Printf("ERROR: Failed to execute save operation for %s: %v", t.info.TableName, err)
+		log.Errorf("Failed to execute save operation for %s: %v", t.info.TableName, err)
 		return mutation, fmt.Errorf("database save operation failed: %w", err)
 	}
 
@@ -428,7 +432,7 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 		if isNew {
 			lastID, errID := result.LastInsertId()
 			if errID != nil {
-				log.Printf("WARN: Could not get LastInsertId for %s: %v", t.info.TableName, errID)
+				log.Warnf("Could not get LastInsertId for %s: %v", t.info.TableName, errID)
 			} else {
 				if setter, ok := any(value).(interface{ SetID(int64) }); ok {
 					setter.SetID(lastID)
@@ -438,7 +442,7 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 		// --- Set NewRecord flag to false after save ---
 		setNewRecordFlagIfBaseModel(value, false)
 	} else {
-		log.Printf("[WARN] saveInternal: Could not set ID or NewRecordFlag on model value for %T", value)
+		log.Warnf("saveInternal: Could not set ID or NewRecordFlag on model value for %T", value)
 	}
 
 	mutation.changedFields = changedFields
@@ -461,21 +465,21 @@ func (t *Thing[T]) finalizeSave(ctx context.Context, mutation saveMutation[T]) {
 	// --- Update Cache ---
 	switch {
 	case t.cache == nil:
-		log.Printf("[DEBUG] saveInternal: Cache is nil, skipping cache update for %T", value)
+		log.Debugf("saveInternal: Cache is nil, skipping cache update for %T", value)
 	case !modelValue.IsValid():
-		log.Printf("[WARN] saveInternal: Model value invalid, skipping cache update for %T", value)
+		log.Warnf("saveInternal: Model value invalid, skipping cache update for %T", value)
 	default: // t.cache != nil && modelValue.IsValid()
 		cacheKey := generateCacheKey(t.info.TableName, value.GetID())
 		lockKey := cacheKey + ":lock"
 
 		errLock := WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
 			if errCache := t.cache.SetModel(ctx, cacheKey, value, t.info.Fields, getGlobalCacheTTL()); errCache != nil {
-				log.Printf("WARN: Failed to update cache for %s after save: %v", cacheKey, errCache)
+				log.Warnf("Failed to update cache for %s after save: %v", cacheKey, errCache)
 			}
 			return nil
 		})
 		if errLock != nil {
-			log.Printf("WARN: Failed to acquire lock for cache update %s: %v", lockKey, errLock)
+			log.Warnf("Failed to acquire lock for cache update %s: %v", lockKey, errLock)
 		}
 
 		// Update Query Caches (Incremental)
@@ -488,14 +492,14 @@ func (t *Thing[T]) finalizeSave(ctx context.Context, mutation saveMutation[T]) {
 	if modelValue.IsValid() {
 		if mutation.isNew {
 			if err := triggerEvent(ctx, EventTypeAfterCreate, value, nil); err != nil {
-				log.Printf("WARN: AfterCreate hook failed: %v", err)
+				log.Warnf("AfterCreate hook failed: %v", err)
 			}
 		}
 		if err := triggerEvent(ctx, EventTypeAfterSave, value, mutation.changedFields); err != nil {
-			log.Printf("WARN: AfterSave hook failed: %v", err)
+			log.Warnf("AfterSave hook failed: %v", err)
 		}
 	} else {
-		log.Printf("[WARN] saveInternal: Model value invalid, skipping AfterSave/AfterCreate hooks for %T", value)
+		log.Warnf("saveInternal: Model value invalid, skipping AfterSave/AfterCreate hooks for %T", value)
 	}
 }
 
@@ -518,7 +522,7 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 			return fmt.Errorf("BeforeDelete hook failed: %w", err)
 		}
 	} else {
-		log.Printf("[WARN] deleteInternal: Model value invalid, skipping BeforeDelete hook for %T", value)
+		log.Warnf("deleteInternal: Model value invalid, skipping BeforeDelete hook for %T", value)
 	}
 	if executor := t.txExecutor(); executor != nil {
 		query := t.db.Builder().BuildDeleteSQL(tableName, t.info.PkName)
@@ -528,7 +532,7 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 		}
 		rowsAffected, _ := result.RowsAffected()
 		if rowsAffected == 0 {
-			log.Printf("DEBUG DB DELETE: Record %s %d not found.", tableName, id)
+			log.Debugf("DB DELETE: Record %s %d not found.", tableName, id)
 			return common.ErrNotFound
 		}
 		t.registerTxDelete(value)
@@ -548,12 +552,12 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 
 		rowsAffected, _ := result.RowsAffected()
 		if rowsAffected == 0 {
-			log.Printf("DEBUG DB DELETE: Record %s %d not found.", tableName, id)
+			log.Debugf("DB DELETE: Record %s %d not found.", tableName, id)
 		}
 
 		if t.cache != nil {
 			if errCache := t.cache.Delete(ctx, cacheKey); errCache != nil && !errors.Is(errCache, common.ErrNotFound) {
-				log.Printf("WARN: Failed to delete cache key %s during delete operation: %v", cacheKey, errCache)
+				log.Warnf("Failed to delete cache key %s during delete operation: %v", cacheKey, errCache)
 			}
 		}
 
@@ -565,13 +569,13 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 		if reflect.ValueOf(value).IsValid() { // Ensure value is valid before passing
 			t.invalidateAffectedQueryCaches(ctx, value, value, false, true)
 		} else {
-			log.Printf("[WARN] deleteInternal: Model value invalid, skipping query cache invalidation for %s ID %d", tableName, id)
+			log.Warnf("deleteInternal: Model value invalid, skipping query cache invalidation for %s ID %d", tableName, id)
 		}
 		return nil
 	})
 	if err != nil {
 		if errors.Is(err, common.ErrNotFound) {
-			log.Printf("Attempted to delete non-existent record %s %d", tableName, id)
+			log.Warnf("Attempted to delete non-existent record %s %d", tableName, id)
 			return common.ErrNotFound
 		}
 		return fmt.Errorf("delete operation failed (lock or db/cache exec): %w", err)
@@ -580,10 +584,10 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 	// --- Trigger AfterDelete hook (only if lock and DB/Cache action succeeded) ---
 	if reflect.ValueOf(value).IsValid() {
 		if errHook := triggerEvent(ctx, EventTypeAfterDelete, value, nil); errHook != nil {
-			log.Printf("WARN: AfterDelete hook failed: %v", errHook)
+			log.Warnf("AfterDelete hook failed: %v", errHook)
 		}
 	} else {
-		log.Printf("[WARN] deleteInternal: Model value invalid, skipping AfterDelete hook for %T", value)
+		log.Warnf("deleteInternal: Model value invalid, skipping AfterDelete hook for %T", value)
 	}
 
 	return nil // Success
@@ -598,18 +602,18 @@ func (t *Thing[T]) finalizeDelete(ctx context.Context, value T) error {
 	lockKey := cacheKey + ":lock"
 	err := WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
 		if errCache := t.cache.Delete(ctx, cacheKey); errCache != nil && !errors.Is(errCache, common.ErrNotFound) {
-			log.Printf("WARN: Failed to delete cache key %s during delete operation: %v", cacheKey, errCache)
+			log.Warnf("Failed to delete cache key %s during delete operation: %v", cacheKey, errCache)
 			return errCache
 		}
 		t.invalidateAffectedQueryCaches(ctx, value, value, false, true)
 		return nil
 	})
 	if err != nil {
-		log.Printf("WARN: Failed to finalize delete cache state for %s %d: %v", t.info.TableName, id, err)
+		log.Warnf("Failed to finalize delete cache state for %s %d: %v", t.info.TableName, id, err)
 	}
 	if reflect.ValueOf(value).IsValid() {
 		if errHook := triggerEvent(ctx, EventTypeAfterDelete, value, nil); errHook != nil {
-			log.Printf("WARN: AfterDelete hook failed: %v", errHook)
+			log.Warnf("AfterDelete hook failed: %v", errHook)
 		}
 	}
 	return err
@@ -663,7 +667,7 @@ func (t *Thing[T]) SaveMany(values []T) error {
 	defer func() {
 		if !committed {
 			if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-				log.Printf("WARN: SaveMany rollback failed: %v", rollbackErr)
+				log.Warnf("SaveMany rollback failed: %v", rollbackErr)
 			}
 		}
 	}()
@@ -711,14 +715,14 @@ func (t *Thing[T]) SoftDelete(value T) error {
 	if deletedField.IsValid() && deletedField.CanSet() {
 		deletedField.SetBool(true)
 	} else {
-		log.Printf("[ERROR] SoftDelete: could not set Deleted field via reflection for %T, val=%+v", value, val.Interface())
+		log.Errorf("SoftDelete: could not set Deleted field via reflection for %T, val=%+v", value, val.Interface())
 		return errors.New("SoftDelete: could not set Deleted field via reflection")
 	}
 	updatedAtField := val.FieldByName("UpdatedAt")
 	if updatedAtField.IsValid() && updatedAtField.CanSet() {
 		updatedAtField.Set(reflect.ValueOf(now))
 	} else {
-		log.Printf("WARN: SoftDelete could not set UpdatedAt via reflection for %s ID %d", t.info.TableName, id)
+		log.Warnf("SoftDelete could not set UpdatedAt via reflection for %s ID %d", t.info.TableName, id)
 	}
 
 	// Call saveInternal - it will detect only Deleted and UpdatedAt changed
@@ -729,7 +733,7 @@ func (t *Thing[T]) SoftDelete(value T) error {
 	if t.inTransaction() {
 		t.txSession.addFinalizer(func(ctx context.Context) error {
 			if errHook := triggerEvent(ctx, EventTypeAfterSoftDelete, value, nil); errHook != nil {
-				log.Printf("WARN: AfterSoftDelete hook failed: %v", errHook)
+				log.Warnf("AfterSoftDelete hook failed: %v", errHook)
 				return errHook
 			}
 			return nil
@@ -739,7 +743,7 @@ func (t *Thing[T]) SoftDelete(value T) error {
 
 	// --- Trigger AfterSoftDelete hook (only if save succeeded) ---
 	if errHook := triggerEvent(t.ctx, EventTypeAfterSoftDelete, value, nil); errHook != nil {
-		log.Printf("WARN: AfterSoftDelete hook failed: %v", errHook)
+		log.Warnf("AfterSoftDelete hook failed: %v", errHook)
 	}
 
 	return nil // Success
@@ -777,7 +781,7 @@ func (t *Thing[T]) DeleteMany(values []T) error {
 	defer func() {
 		if !committed {
 			if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-				log.Printf("WARN: DeleteMany rollback failed: %v", rollbackErr)
+				log.Warnf("DeleteMany rollback failed: %v", rollbackErr)
 			}
 		}
 	}()
@@ -785,7 +789,7 @@ func (t *Thing[T]) DeleteMany(values []T) error {
 	deletedValues := make([]T, 0, len(values))
 	for i, value := range values {
 		modelValue := reflect.ValueOf(value)
-		if !modelValue.IsValid() || (modelValue.Kind() == reflect.Ptr && modelValue.IsNil()) {
+		if !modelValue.IsValid() || (modelValue.Kind() == reflect.Pointer && modelValue.IsNil()) {
 			return fmt.Errorf("DeleteMany item %d failed: value (model pointer) is nil", i)
 		}
 
@@ -856,8 +860,8 @@ func (t *Thing[T]) ByIDs(ids []int64, preloads ...string) (map[int64]T, error) {
 			resultsMapTyped[id] = typedModel
 			resultsSliceForPreload = append(resultsSliceForPreload, typedModel)
 		} else {
-			log.Printf("WARN: ByIDs: Could not assert type for ID %d", id)
-			log.Printf("DEBUG: modelVal.Interface() type: %T, reflect.TypeOf((*T)(nil)).Elem(): %v", modelVal.Interface(), reflect.TypeOf((*T)(nil)).Elem())
+			log.Warnf("ByIDs: Could not assert type for ID %d", id)
+			log.Debugf("modelVal.Interface() type: %T, reflect.TypeOf((*T)(nil)).Elem(): %v", modelVal.Interface(), reflect.TypeOf((*T)(nil)).Elem())
 		}
 	}
 
@@ -865,7 +869,7 @@ func (t *Thing[T]) ByIDs(ids []int64, preloads ...string) (map[int64]T, error) {
 	if len(preloads) > 0 && len(resultsSliceForPreload) > 0 {
 		for _, preloadName := range preloads {
 			if preloadErr := t.preloadRelations(t.ctx, resultsSliceForPreload, preloadName); preloadErr != nil {
-				log.Printf("WARN: ByIDs: failed to apply preload '%s': %v", preloadName, preloadErr)
+				log.Warnf("ByIDs: failed to apply preload '%s': %v", preloadName, preloadErr)
 			}
 		}
 	}

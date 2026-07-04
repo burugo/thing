@@ -38,43 +38,40 @@ func (d SQLiteDialector) Placeholder(_ int) string {
 	return "?"
 }
 
-// SQLiteAdapter implements the thing.DBAdapter interface for SQLite.
-type SQLiteAdapter struct {
-	db      *sql.DB // Changed from *sqlx.DB
+// adapter implements the thing.DBAdapter interface for SQLite.
+type adapter struct {
+	db      *sql.DB
 	dsn     string
 	closeMx sync.Mutex
 	closed  bool
-	builder thing.SQLBuilder // Added SQLBuilder field
+	builder thing.SQLBuilder
 }
 
+var _ thing.DBAdapter = (*adapter)(nil)
+
 // NewSQLiteAdapter creates a new SQLite database adapter.
-// Implements the public DBAdapter interface.
-func NewSQLiteAdapter(dsn string) (*SQLiteAdapter, error) {
-	log.Printf("Initializing SQLite adapter with DSN: %s", dsn)
-	// db, err := sqlx.Connect("sqlite3", dsn) // Replaced sqlx.Connect
-	db, err := sql.Open("sqlite3", dsn) // Use sql.Open
+func NewSQLiteAdapter(dsn string) (thing.DBAdapter, error) {
+	log.Debugf("initializing SQLite adapter")
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite connection: %w", err)
 	}
 
-	// Configure connection pool settings (optional but recommended)
-	db.SetMaxOpenConns(defaultMaxOpenConns)       // Example value
-	db.SetMaxIdleConns(defaultMaxIdleConns)       // Example value
-	db.SetConnMaxLifetime(defaultConnMaxLifetime) // Example value
+	db.SetMaxOpenConns(defaultMaxOpenConns)
+	db.SetMaxIdleConns(defaultMaxIdleConns)
+	db.SetConnMaxLifetime(defaultConnMaxLifetime)
 
-	// Ping the database to verify connection
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // Add timeout for ping
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := db.PingContext(ctx); err != nil { // Use PingContext explicitly
+	if err := db.PingContext(ctx); err != nil {
 		db.Close() // Close the pool if ping fails
 		return nil, fmt.Errorf("failed to ping sqlite database: %w", err)
 	}
 
-	// Create a SQLBuilder with SQLite dialect
 	builder := thing.NewSQLBuilder(SQLiteDialector{})
 
-	log.Println("SQLite adapter initialized successfully.")
-	return &SQLiteAdapter{
+	log.Infof("SQLite adapter initialized successfully")
+	return &adapter{
 		db:      db,
 		dsn:     dsn,
 		builder: builder,
@@ -83,11 +80,11 @@ func NewSQLiteAdapter(dsn string) (*SQLiteAdapter, error) {
 
 // Get retrieves a single row and scans it into the destination struct.
 // Uses QueryContext and prepares scan destinations based on returned columns.
-func (a *SQLiteAdapter) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+func (a *adapter) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
 	if a.isClosed() {
 		return fmt.Errorf("adapter is closed")
 	}
-	log.Printf("DB Get (sql): %s [%v]", query, args)
+	log.Debugf("DB Get: %s arg_count=%d", query, len(args))
 	start := time.Now()
 
 	rows, err := a.db.QueryContext(ctx, query, args...)
@@ -107,7 +104,7 @@ func (a *SQLiteAdapter) Get(ctx context.Context, dest interface{}, query string,
 
 	// Prepare scan destinations based on destination struct type
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
+	if destVal.Kind() != reflect.Pointer || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("get: destination must be a non-nil pointer to a struct, got %T", dest)
 	}
 	structVal := destVal.Elem() // The actual struct value
@@ -145,27 +142,27 @@ func (a *SQLiteAdapter) Get(ctx context.Context, dest interface{}, query string,
 	// Check if any row was found
 	if rowCount == 0 {
 		duration := time.Since(start)
-		log.Printf("DB Get (No Rows): %s [%v] (%s)", query, args, duration)
+		log.Debugf("DB Get no rows: %s arg_count=%d (%s)", query, len(args), duration)
 		return common.ErrNotFound // Use common.ErrNotFound
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Get (Success): %s [%v] (%s)", query, args, duration)
+	log.Debugf("DB Get success: %s arg_count=%d (%s)", query, len(args), duration)
 	return nil
 }
 
 // Select executes a query and scans the results into a slice.
 // Dynamically creates scan destinations based on query columns.
-func (a *SQLiteAdapter) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+func (a *adapter) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
 	if a.isClosed() {
 		return fmt.Errorf("adapter is closed")
 	}
 
-	log.Printf("DB Select (sql): %s [%v]", query, args)
+	log.Debugf("DB Select: %s arg_count=%d", query, len(args))
 	start := time.Now()
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.Elem().Kind() != reflect.Slice {
+	if destVal.Kind() != reflect.Pointer || destVal.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("select: destination must be a pointer to a slice, got %T", dest)
 	}
 	sliceVal := destVal.Elem()
@@ -186,7 +183,7 @@ func (a *SQLiteAdapter) Select(ctx context.Context, dest interface{}, query stri
 	}
 
 	isBasicTypeSlice := dbscan.IsBasicType(elemType)
-	isPtrElem := elemType.Kind() == reflect.Ptr
+	isPtrElem := elemType.Kind() == reflect.Pointer
 	baseElemType := elemType
 	if isPtrElem {
 		baseElemType = elemType.Elem()
@@ -245,13 +242,13 @@ func (a *SQLiteAdapter) Select(ctx context.Context, dest interface{}, query stri
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Select OK: %s [%v] (%d rows, %s)", query, args, rowCount, duration)
+	log.Debugf("DB Select OK: %s arg_count=%d (%d rows, %s)", query, len(args), rowCount, duration)
 	return nil
 }
 
 // Exec executes a query that doesn't return rows (INSERT, UPDATE, DELETE).
 // Uses standard sql.DB.ExecContext
-func (a *SQLiteAdapter) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+func (a *adapter) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	if a.isClosed() {
 		return nil, fmt.Errorf("adapter is closed")
 	}
@@ -264,12 +261,12 @@ func (a *SQLiteAdapter) Exec(ctx context.Context, query string, args ...interfac
 	}
 	rowsAffected, _ := result.RowsAffected()
 	lastInsertID, _ := result.LastInsertId()
-	log.Printf("DB Exec: %s [%v] (Affected: %d, LastInsertID: %d) (%s)", query, args, rowsAffected, lastInsertID, duration)
+	log.Debugf("DB Exec: %s arg_count=%d (Affected: %d, LastInsertID: %d) (%s)", query, len(args), rowsAffected, lastInsertID, duration)
 	return result, nil
 }
 
 // GetCount executes a SELECT COUNT(*) query based on the provided parameters.
-func (a *SQLiteAdapter) GetCount(ctx context.Context, tableName string, where string, args []interface{}) (int64, error) {
+func (a *adapter) GetCount(ctx context.Context, tableName string, where string, args []interface{}) (int64, error) {
 	if a.isClosed() {
 		return 0, fmt.Errorf("adapter is closed")
 	}
@@ -290,31 +287,31 @@ func (a *SQLiteAdapter) GetCount(ctx context.Context, tableName string, where st
 }
 
 // BeginTx starts a new database transaction.
-func (a *SQLiteAdapter) BeginTx(ctx context.Context, opts *sql.TxOptions) (thing.Tx, error) { // Return public interface type
+func (a *adapter) BeginTx(ctx context.Context, opts *sql.TxOptions) (thing.Tx, error) {
 	if a.isClosed() {
 		return nil, fmt.Errorf("adapter is closed")
 	}
-	log.Println("DB Transaction Started")
-	tx, err := a.db.BeginTx(ctx, opts) // Use standard BeginTx
+	log.Debugf("DB Transaction Started")
+	sqlTx, err := a.db.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin sqlite transaction: %w", err)
 	}
-	return &SQLiteTx{tx: tx}, nil
+	return &tx{tx: sqlTx}, nil
 }
 
 // Close closes the database connection pool.
-func (a *SQLiteAdapter) Close() error {
+func (a *adapter) Close() error {
 	a.closeMx.Lock()
 	defer a.closeMx.Unlock()
 	if a.closed {
 		return nil
 	}
-	log.Println("SQLite adapter closed.")
+	log.Infof("SQLite adapter closed")
 	a.closed = true
 	return a.db.Close()
 }
 
-func (a *SQLiteAdapter) isClosed() bool {
+func (a *adapter) isClosed() bool {
 	a.closeMx.Lock()
 	defer a.closeMx.Unlock()
 	return a.closed
@@ -322,15 +319,15 @@ func (a *SQLiteAdapter) isClosed() bool {
 
 // --- Transaction Wrapper ---
 
-// SQLiteTx wraps a standard sql.Tx to implement the interfaces.Tx interface.
-type SQLiteTx struct {
-	tx *sql.Tx // Changed from *sqlx.Tx
+// tx wraps a standard sql.Tx.
+type tx struct {
+	tx *sql.Tx
 }
 
 // Get retrieves a single row within the transaction.
 // Uses QueryContext and prepares scan destinations based on returned columns.
-func (t *SQLiteTx) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	log.Printf("DB Tx Get (sql): %s [%v]", query, args)
+func (t *tx) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+	log.Debugf("DB Tx Get: %s arg_count=%d", query, len(args))
 	start := time.Now()
 
 	rows, err := t.tx.QueryContext(ctx, query, args...)
@@ -350,7 +347,7 @@ func (t *SQLiteTx) Get(ctx context.Context, dest interface{}, query string, args
 
 	// Prepare scan destinations based on destination struct type
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
+	if destVal.Kind() != reflect.Pointer || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("tx get: destination must be a non-nil pointer to a struct, got %T", dest)
 	}
 	structVal := destVal.Elem() // The actual struct value
@@ -388,23 +385,23 @@ func (t *SQLiteTx) Get(ctx context.Context, dest interface{}, query string, args
 	// Check if any row was found
 	if rowCount == 0 {
 		duration := time.Since(start)
-		log.Printf("DB Tx Get (No Rows): %s [%v] (%s)", query, args, duration)
+		log.Debugf("DB Tx Get no rows: %s arg_count=%d (%s)", query, len(args), duration)
 		return common.ErrNotFound // Use common.ErrNotFound
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Tx Get (Success): %s [%v] (%s)", query, args, duration)
+	log.Debugf("DB Tx Get success: %s arg_count=%d (%s)", query, len(args), duration)
 	return nil
 }
 
 // Select executes a query within the transaction and scans results into a slice.
 // Dynamically creates scan destinations based on query columns.
-func (t *SQLiteTx) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	log.Printf("DB Tx Select (sql): %s [%v]", query, args)
+func (t *tx) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+	log.Debugf("DB Tx Select: %s arg_count=%d", query, len(args))
 	start := time.Now()
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.Elem().Kind() != reflect.Slice {
+	if destVal.Kind() != reflect.Pointer || destVal.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("tx select: destination must be a pointer to a slice, got %T", dest)
 	}
 	sliceVal := destVal.Elem()
@@ -425,7 +422,7 @@ func (t *SQLiteTx) Select(ctx context.Context, dest interface{}, query string, a
 	}
 
 	isBasicTypeSlice := dbscan.IsBasicType(elemType)
-	isPtrElem := elemType.Kind() == reflect.Ptr
+	isPtrElem := elemType.Kind() == reflect.Pointer
 	baseElemType := elemType
 	if isPtrElem {
 		baseElemType = elemType.Elem()
@@ -484,12 +481,12 @@ func (t *SQLiteTx) Select(ctx context.Context, dest interface{}, query string, a
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Tx Select OK: %s [%v] (%d rows, %s)", query, args, rowCount, duration)
+	log.Debugf("DB Tx Select OK: %s arg_count=%d (%d rows, %s)", query, len(args), rowCount, duration)
 	return nil
 }
 
 // Exec executes a query within the transaction that doesn't return rows.
-func (t *SQLiteTx) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+func (t *tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	start := time.Now()
 	result, err := t.tx.ExecContext(ctx, query, args...)
 	duration := time.Since(start)
@@ -499,47 +496,47 @@ func (t *SQLiteTx) Exec(ctx context.Context, query string, args ...interface{}) 
 	}
 	rowsAffected, _ := result.RowsAffected()
 	lastInsertID, _ := result.LastInsertId()
-	log.Printf("DB Tx Exec: %s [%v] (Affected: %d, LastInsertID: %d) (%s)", query, args, rowsAffected, lastInsertID, duration)
+	log.Debugf("DB Tx Exec: %s arg_count=%d (Affected: %d, LastInsertID: %d) (%s)", query, len(args), rowsAffected, lastInsertID, duration)
 	return result, nil
 }
 
 // Commit commits the transaction.
-func (t *SQLiteTx) Commit() error {
+func (t *tx) Commit() error {
 	err := t.tx.Commit()
 	if err != nil {
 		log.Errorf("DB Transaction Commit Error: %v", err)
 		return fmt.Errorf("sqlite commit error: %w", err)
 	}
-	log.Println("DB Transaction Committed")
+	log.Debugf("DB Transaction Committed")
 	return nil
 }
 
 // Rollback rolls back the transaction.
-func (t *SQLiteTx) Rollback() error {
+func (t *tx) Rollback() error {
 	err := t.tx.Rollback()
 	if err != nil {
 		// It's conventional not to wrap sql.ErrTxDone
 		if errors.Is(err, sql.ErrTxDone) {
-			log.Printf("DB Transaction Rollback Warning: %v", err)
+			log.Warnf("DB Transaction Rollback Warning: %v", err)
 			return err // Return original error
 		}
 		log.Errorf("DB Transaction Rollback Error: %v", err)
 		return fmt.Errorf("sqlite rollback error: %w", err)
 	}
-	log.Println("DB Transaction Rolled Back")
+	log.Debugf("DB Transaction Rolled Back")
 	return nil
 }
 
 // DB returns the underlying *sql.DB for advanced use cases.
-func (a *SQLiteAdapter) DB() *sql.DB {
+func (a *adapter) DB() *sql.DB {
 	return a.db
 }
 
-func (a *SQLiteAdapter) Builder() thing.SQLBuilder {
+func (a *adapter) Builder() thing.SQLBuilder {
 	return a.builder
 }
 
-func (a *SQLiteAdapter) DialectName() string {
+func (a *adapter) DialectName() string {
 	return "sqlite"
 }
 
@@ -547,6 +544,6 @@ func (a *SQLiteAdapter) DialectName() string {
 func init() {
 	thing.RegisterIntrospectorFactory("sqlite", func(adapter thing.DBAdapter) schema.Introspector {
 		db := adapter.DB()
-		return &SQLiteIntrospector{DB: db}
+		return &introspector{DB: db}
 	})
 }

@@ -115,7 +115,7 @@ func (t *Thing[T]) ToJSON(model interface{}, opts ...JSONOption) ([]byte, error)
 	kind := val.Kind()
 
 	// Handle pointer to single model
-	if kind == reflect.Ptr {
+	if kind == reflect.Pointer {
 		if val.IsNil() {
 			return nil, errors.New("cannot serialize nil pointer")
 		}
@@ -129,7 +129,7 @@ func (t *Thing[T]) ToJSON(model interface{}, opts ...JSONOption) ([]byte, error)
 		for i := 0; i < val.Len(); i++ {
 			itemVal := val.Index(i)
 			// If item is pointer, dereference
-			if itemVal.Kind() == reflect.Ptr && !itemVal.IsNil() {
+			if itemVal.Kind() == reflect.Pointer && !itemVal.IsNil() {
 				itemVal = itemVal.Elem()
 			}
 			result[i] = t.serializeValue(itemVal, options)
@@ -154,7 +154,7 @@ func (t *Thing[T]) serializeValue(val reflect.Value, options *JSONOptions) inter
 	kind := val.Kind()
 
 	// --- Handle Pointers ---
-	if kind == reflect.Ptr {
+	if kind == reflect.Pointer {
 		if val.IsNil() {
 			return nil // Handle nil pointers
 		}
@@ -362,7 +362,7 @@ func (t *Thing[T]) serializeValue(val reflect.Value, options *JSONOptions) inter
 					}
 				}
 				switch fieldVal.Kind() {
-				case reflect.Struct, reflect.Ptr:
+				case reflect.Struct, reflect.Pointer:
 					valToSet := t.serializeValue(fieldVal, optionsToPassDown)
 					ordered.Set(outKey, valToSet)
 				case reflect.Slice, reflect.Array:
@@ -447,9 +447,10 @@ func ParseFieldsDSL(dsl string) (*JSONOptions, error) {
 				nestStart := i + 1
 				nestEnd := nestStart
 				for nestEnd < len(input) && braceCount > 0 {
-					if input[nestEnd] == '{' {
+					switch input[nestEnd] {
+					case '{':
 						braceCount++
-					} else if input[nestEnd] == '}' {
+					case '}':
 						braceCount--
 					}
 					nestEnd++

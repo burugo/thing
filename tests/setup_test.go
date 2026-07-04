@@ -60,8 +60,8 @@ func setupTestDB(tb testing.TB) (thing.DBAdapter, *mockCacheClient, func()) {
 	// Initialize mock mockcache
 	mockcache := &mockCacheClient{}
 
-	// Wrap SQLiteAdapter in mockDBAdapter for counting
-	mockDB := &mockDBAdapter{SQLiteAdapter: adapter}
+	// Wrap DBAdapter in mockDBAdapter for counting
+	mockDB := &mockDBAdapter{DBAdapter: adapter}
 
 	// Reset the global query cache index to prevent interference between tests
 	cache.ResetGlobalCacheIndex()

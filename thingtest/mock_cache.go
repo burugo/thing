@@ -13,6 +13,7 @@ import (
 
 	"github.com/burugo/thing"
 	"github.com/burugo/thing/common"
+	"github.com/burugo/thing/internal/listeners"
 )
 
 // MockCache is an in-memory CacheClient test double with real storage behavior
@@ -33,6 +34,11 @@ func NewMockCache() *MockCache {
 	m := &MockCache{}
 	m.Reset()
 	return m
+}
+
+// ResetListeners clears all registered Thing lifecycle event listeners.
+func ResetListeners() {
+	listeners.Reset()
 }
 
 func (m *MockCache) Reset() {
@@ -320,7 +326,8 @@ func (m *MockCache) GetModelCount() int {
 func (m *MockCache) AssertSetCalls(t interface {
 	Helper()
 	Errorf(string, ...interface{})
-}, expected int, msgAndArgs ...interface{}) {
+}, expected int, msgAndArgs ...interface{},
+) {
 	t.Helper()
 	if got := m.Counters["Set"]; got != expected {
 		t.Errorf("expected Set calls %d, got %d: %v", expected, got, msgAndArgs)
@@ -330,7 +337,8 @@ func (m *MockCache) AssertSetCalls(t interface {
 func (m *MockCache) AssertSetModelCalls(t interface {
 	Helper()
 	Errorf(string, ...interface{})
-}, expected int, msgAndArgs ...interface{}) {
+}, expected int, msgAndArgs ...interface{},
+) {
 	t.Helper()
 	if got := m.Counters["SetModel"]; got != expected {
 		t.Errorf("expected SetModel calls %d, got %d: %v", expected, got, msgAndArgs)

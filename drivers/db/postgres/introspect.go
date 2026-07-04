@@ -9,15 +9,15 @@ import (
 	driversSchema "github.com/burugo/thing/drivers/schema"
 )
 
-// PostgreSQLIntrospector implements schema.Introspector for PostgreSQL.
-type PostgreSQLIntrospector struct {
+// introspector implements schema.Introspector for PostgreSQL.
+type introspector struct {
 	DB *sql.DB
 }
 
 // GetTableInfo introspects the given table and returns its schema info (PostgreSQL).
-func (pi *PostgreSQLIntrospector) GetTableInfo(ctx context.Context, tableName string) (*driversSchema.TableInfo, error) {
+func (pi *introspector) GetTableInfo(ctx context.Context, tableName string) (*driversSchema.TableInfo, error) {
 	if pi.DB == nil {
-		return nil, fmt.Errorf("PostgreSQLIntrospector: DB is nil")
+		return nil, fmt.Errorf("postgres introspector: DB is nil")
 	}
 
 	var tableOID int64

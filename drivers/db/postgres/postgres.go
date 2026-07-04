@@ -32,30 +32,28 @@ func (d Dialector) Placeholder(index int) string {
 	return fmt.Sprintf("$%d", index)
 }
 
-// PostgreSQLAdapter implements the DBAdapter interface for PostgreSQL.
-type Adapter struct {
+// adapter implements the DBAdapter interface for PostgreSQL.
+type adapter struct {
 	db      *sql.DB
 	builder thing.SQLBuilder
 }
 
-// PostgreSQLTx implements the Tx interface for PostgreSQL.
-type Tx struct {
+// tx implements the Tx interface for PostgreSQL.
+type tx struct {
 	tx      *sql.Tx
 	builder thing.SQLBuilder
 }
 
 // Compile-time checks to ensure interfaces are implemented.
 var (
-	_ thing.DBAdapter = (*Adapter)(nil)
-	_ thing.Tx        = (*Tx)(nil)
+	_ thing.DBAdapter = (*adapter)(nil)
+	_ thing.Tx        = (*tx)(nil)
 )
 
 // --- Constructor ---
 
 // NewPostgreSQLAdapter creates a new PostgreSQL adapter instance.
 func NewPostgreSQLAdapter(dsn string) (thing.DBAdapter, error) {
-	// return nil, fmt.Errorf("NewPostgreSQLAdapter not yet implemented") // Remove placeholder
-
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open postgres connection: %w", err)
@@ -79,8 +77,8 @@ func NewPostgreSQLAdapter(dsn string) (thing.DBAdapter, error) {
 	// Create a SQLBuilder with PostgreSQL dialect
 	builder := thing.NewSQLBuilder(Dialector{})
 
-	log.Println("PostgreSQL adapter initialized successfully.")
-	return &Adapter{
+	log.Infof("PostgreSQL adapter initialized successfully")
+	return &adapter{
 		db:      db,
 		builder: builder,
 	}, nil
@@ -88,16 +86,15 @@ func NewPostgreSQLAdapter(dsn string) (thing.DBAdapter, error) {
 
 // --- DBAdapter Methods ---
 
-func (a *Adapter) Close() error {
-	log.Println("PostgreSQL adapter: Closing connection")
-	// return fmt.Errorf("PostgreSQLAdapter.Close not implemented") // Remove placeholder
+func (a *adapter) Close() error {
+	log.Infof("PostgreSQL adapter closing connection")
 	if a.db != nil {
 		err := a.db.Close()
 		if err != nil {
-			log.Printf("Error closing PostgreSQL adapter: %v", err)
+			log.Errorf("error closing PostgreSQL adapter: %v", err)
 			return fmt.Errorf("error closing postgres connection: %w", err)
 		}
-		log.Println("PostgreSQL adapter closed.")
+		log.Infof("PostgreSQL adapter closed")
 		return nil
 	}
 	return errors.New("postgres adapter is nil or already closed")
@@ -106,12 +103,9 @@ func (a *Adapter) Close() error {
 // Get retrieves a single row and scans it into the destination struct.
 // Uses QueryContext and prepares scan destinations based on returned columns.
 // PostgreSQL uses '$N' placeholders.
-func (a *Adapter) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	// TODO: Handle sql.ErrNoRows
-	// return fmt.Errorf("PostgreSQLAdapter.Get not implemented") // Remove placeholder
-
+func (a *adapter) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
 	reboundQuery := a.builder.Rebind(query)
-	log.Printf("DB Get (PostgreSQL): %s [%v] (Original: %s)", reboundQuery, args, query)
+	log.Debugf("DB Get (PostgreSQL): %s arg_count=%d", reboundQuery, len(args))
 	start := time.Now()
 
 	rows, err := a.db.QueryContext(ctx, reboundQuery, args...)
@@ -130,7 +124,7 @@ func (a *Adapter) Get(ctx context.Context, dest interface{}, query string, args 
 	}
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
+	if destVal.Kind() != reflect.Pointer || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("get: destination must be a non-nil pointer to a struct, got %T", dest)
 	}
 	structVal := destVal.Elem()
@@ -165,26 +159,24 @@ func (a *Adapter) Get(ctx context.Context, dest interface{}, query string, args 
 
 	if rowCount == 0 {
 		duration := time.Since(start)
-		log.Printf("DB Get (No Rows - PostgreSQL): %s [%v] (%s)", reboundQuery, args, duration)
+		log.Debugf("DB Get no rows (PostgreSQL): %s arg_count=%d (%s)", reboundQuery, len(args), duration)
 		return common.ErrNotFound
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Get (Success - PostgreSQL): %s [%v] (%s)", reboundQuery, args, duration)
+	log.Debugf("DB Get success (PostgreSQL): %s arg_count=%d (%s)", reboundQuery, len(args), duration)
 	return nil
 }
 
 // Select executes a query and scans the results into a slice.
 // PostgreSQL uses '$N' placeholders.
-func (a *Adapter) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	// return fmt.Errorf("PostgreSQLAdapter.Select not implemented") // Remove placeholder
-
+func (a *adapter) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
 	reboundQuery := a.builder.Rebind(query)
-	log.Printf("DB Select (PostgreSQL): %s [%v] (Original: %s)", reboundQuery, args, query)
+	log.Debugf("DB Select (PostgreSQL): %s arg_count=%d", reboundQuery, len(args))
 	start := time.Now()
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.Elem().Kind() != reflect.Slice {
+	if destVal.Kind() != reflect.Pointer || destVal.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("select: destination must be a pointer to a slice, got %T", dest)
 	}
 	sliceVal := destVal.Elem()
@@ -205,7 +197,7 @@ func (a *Adapter) Select(ctx context.Context, dest interface{}, query string, ar
 	}
 
 	isBasicTypeSlice := dbscan.IsBasicType(elemType)
-	isPtrElem := elemType.Kind() == reflect.Ptr
+	isPtrElem := elemType.Kind() == reflect.Pointer
 	baseElemType := elemType
 	if isPtrElem {
 		baseElemType = elemType.Elem()
@@ -263,13 +255,13 @@ func (a *Adapter) Select(ctx context.Context, dest interface{}, query string, ar
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Select OK (PostgreSQL): %s [%v] (%d rows, %s)", reboundQuery, args, rowCount, duration)
+	log.Debugf("DB Select OK (PostgreSQL): %s arg_count=%d (%d rows, %s)", reboundQuery, len(args), rowCount, duration)
 	return nil
 }
 
 // Exec executes a query that doesn't return rows.
 // PostgreSQL uses '$N' placeholders.
-func (a *Adapter) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+func (a *adapter) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	reboundQuery := a.builder.Rebind(query)
 	start := time.Now()
 
@@ -280,13 +272,13 @@ func (a *Adapter) Exec(ctx context.Context, query string, args ...interface{}) (
 		return nil, fmt.Errorf("postgres ExecContext error: %w", err)
 	}
 	rowsAffected, _ := result.RowsAffected()
-	log.Printf("DB Exec (PostgreSQL): %s [%v] (Affected: %d) (%s)", reboundQuery, args, rowsAffected, duration)
+	log.Debugf("DB Exec (PostgreSQL): %s arg_count=%d (Affected: %d) (%s)", reboundQuery, len(args), rowsAffected, duration)
 	return result, nil
 }
 
 // GetCount executes a SELECT COUNT(*) query.
 // PostgreSQL uses '$N' placeholders.
-func (a *Adapter) GetCount(ctx context.Context, tableName string, where string, args []interface{}) (int64, error) {
+func (a *adapter) GetCount(ctx context.Context, tableName string, where string, args []interface{}) (int64, error) {
 	if tableName == "" {
 		return 0, errors.New("getCount: table name is missing")
 	}
@@ -295,7 +287,7 @@ func (a *Adapter) GetCount(ctx context.Context, tableName string, where string, 
 	}
 	query := a.builder.BuildCountSQL(tableName, where)
 	reboundQuery := a.builder.Rebind(query)
-	log.Printf("DB GetCount (Postgres): %s [%v]", reboundQuery, args)
+	log.Debugf("DB GetCount (Postgres): %s arg_count=%d", reboundQuery, len(args))
 	row := a.db.QueryRowContext(ctx, reboundQuery, args...)
 	var count int64
 	err := row.Scan(&count)
@@ -309,69 +301,61 @@ func (a *Adapter) GetCount(ctx context.Context, tableName string, where string, 
 }
 
 // BeginTx starts a transaction.
-func (a *Adapter) BeginTx(ctx context.Context, opts *sql.TxOptions) (thing.Tx, error) {
-	// return nil, fmt.Errorf("PostgreSQLAdapter.BeginTx not implemented") // Remove placeholder
-
-	log.Println("DB Transaction Started (PostgreSQL)")
-	tx, err := a.db.BeginTx(ctx, opts)
+func (a *adapter) BeginTx(ctx context.Context, opts *sql.TxOptions) (thing.Tx, error) {
+	log.Debugf("DB Transaction Started (PostgreSQL)")
+	sqlTx, err := a.db.BeginTx(ctx, opts)
 	if err != nil {
 		log.Errorf("DB BeginTx Error (PostgreSQL): %v", err)
 		return nil, fmt.Errorf("postgres BeginTx error: %w", err)
 	}
-	return &Tx{tx: tx, builder: a.builder}, nil
+	return &tx{tx: sqlTx, builder: a.builder}, nil
 }
 
 // DB returns the underlying *sql.DB for advanced use cases.
-func (a *Adapter) DB() *sql.DB {
+func (a *adapter) DB() *sql.DB {
 	return a.db
 }
 
 // Builder returns the SQLBuilder associated with the PostgreSQLAdapter.
-func (a *Adapter) Builder() thing.SQLBuilder {
+func (a *adapter) Builder() thing.SQLBuilder {
 	return a.builder
 }
 
 // DialectName returns the name of the database dialect.
-func (a *Adapter) DialectName() string {
+func (a *adapter) DialectName() string {
 	return "postgres"
 }
 
 // --- Tx Methods ---
 
 // Commit commits the transaction.
-func (tx *Tx) Commit() error {
-	// return fmt.Errorf("PostgreSQLTx.Commit not implemented") // Remove placeholder
-
-	log.Println("DB Transaction Committing (PostgreSQL)")
+func (tx *tx) Commit() error {
+	log.Debugf("DB Transaction Committing (PostgreSQL)")
 	err := tx.tx.Commit()
 	if err != nil {
 		log.Errorf("DB Tx Commit Error (PostgreSQL): %v", err)
 		return fmt.Errorf("postgres Tx Commit error: %w", err)
 	}
-	log.Println("DB Transaction Committed (PostgreSQL)")
+	log.Debugf("DB Transaction Committed (PostgreSQL)")
 	return nil
 }
 
 // Rollback rolls back the transaction.
-func (tx *Tx) Rollback() error {
-	// return fmt.Errorf("PostgreSQLTx.Rollback not implemented") // Remove placeholder
-
-	log.Println("DB Transaction Rolling Back (PostgreSQL)")
+func (tx *tx) Rollback() error {
+	log.Debugf("DB Transaction Rolling Back (PostgreSQL)")
 	err := tx.tx.Rollback()
 	if err != nil && !errors.Is(err, sql.ErrTxDone) {
 		log.Errorf("DB Tx Rollback Error (PostgreSQL): %v", err)
 		return fmt.Errorf("postgres Tx Rollback error: %w", err)
 	}
-	log.Println("DB Transaction Rolled Back (PostgreSQL)")
+	log.Debugf("DB Transaction Rolled Back (PostgreSQL)")
 	return nil
 }
 
 // Get executes a query within the transaction.
-func (tx *Tx) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	// return fmt.Errorf("PostgreSQLTx.Get not implemented") // Remove placeholder
-
+func (tx *tx) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
 	reboundQuery := tx.builder.Rebind(query)
-	log.Printf("DB Tx Get (PostgreSQL): %s [%v] (Original: %s)", reboundQuery, args, query)
+	log.Debugf("DB Tx Get (PostgreSQL): %s arg_count=%d", reboundQuery, len(args))
 	start := time.Now()
 
 	rows, err := tx.tx.QueryContext(ctx, reboundQuery, args...)
@@ -390,7 +374,7 @@ func (tx *Tx) Get(ctx context.Context, dest interface{}, query string, args ...i
 	}
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
+	if destVal.Kind() != reflect.Pointer || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("tx get: destination must be a non-nil pointer to a struct, got %T", dest)
 	}
 	structVal := destVal.Elem()
@@ -425,25 +409,23 @@ func (tx *Tx) Get(ctx context.Context, dest interface{}, query string, args ...i
 
 	if rowCount == 0 {
 		duration := time.Since(start)
-		log.Printf("DB Tx Get (No Rows - PostgreSQL): %s [%v] (%s)", reboundQuery, args, duration)
+		log.Debugf("DB Tx Get no rows (PostgreSQL): %s arg_count=%d (%s)", reboundQuery, len(args), duration)
 		return common.ErrNotFound
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Tx Get (Success - PostgreSQL): %s [%v] (%s)", reboundQuery, args, duration)
+	log.Debugf("DB Tx Get success (PostgreSQL): %s arg_count=%d (%s)", reboundQuery, len(args), duration)
 	return nil
 }
 
 // Select executes a query within the transaction.
-func (tx *Tx) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	// return fmt.Errorf("PostgreSQLTx.Select not implemented") // Remove placeholder
-
+func (tx *tx) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
 	reboundQuery := tx.builder.Rebind(query)
-	log.Printf("DB Tx Select (PostgreSQL): %s [%v] (Original: %s)", reboundQuery, args, query)
+	log.Debugf("DB Tx Select (PostgreSQL): %s arg_count=%d", reboundQuery, len(args))
 	start := time.Now()
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.Elem().Kind() != reflect.Slice {
+	if destVal.Kind() != reflect.Pointer || destVal.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("tx select: destination must be a pointer to a slice, got %T", dest)
 	}
 	sliceVal := destVal.Elem()
@@ -464,7 +446,7 @@ func (tx *Tx) Select(ctx context.Context, dest interface{}, query string, args .
 	}
 
 	isBasicTypeSlice := dbscan.IsBasicType(elemType)
-	isPtrElem := elemType.Kind() == reflect.Ptr
+	isPtrElem := elemType.Kind() == reflect.Pointer
 	baseElemType := elemType
 	if isPtrElem {
 		baseElemType = elemType.Elem()
@@ -522,12 +504,12 @@ func (tx *Tx) Select(ctx context.Context, dest interface{}, query string, args .
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Tx Select OK (PostgreSQL): %s [%v] (%d rows, %s)", reboundQuery, args, rowCount, duration)
+	log.Debugf("DB Tx Select OK (PostgreSQL): %s arg_count=%d (%d rows, %s)", reboundQuery, len(args), rowCount, duration)
 	return nil
 }
 
 // Exec executes a query within the transaction.
-func (tx *Tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+func (tx *tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	reboundQuery := tx.builder.Rebind(query)
 	start := time.Now()
 
@@ -538,7 +520,7 @@ func (tx *Tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.
 		return nil, fmt.Errorf("postgres Tx ExecContext error: %w", err)
 	}
 	rowsAffected, _ := result.RowsAffected()
-	log.Printf("DB Tx Exec (PostgreSQL): %s [%v] (Affected: %d) (%s)", reboundQuery, args, rowsAffected, duration)
+	log.Debugf("DB Tx Exec (PostgreSQL): %s arg_count=%d (Affected: %d) (%s)", reboundQuery, len(args), rowsAffected, duration)
 	return result, nil
 }
 
@@ -546,6 +528,6 @@ func (tx *Tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.
 func init() {
 	thing.RegisterIntrospectorFactory("postgres", func(adapter thing.DBAdapter) driversSchema.Introspector {
 		db := adapter.DB()
-		return &PostgreSQLIntrospector{DB: db}
+		return &introspector{DB: db}
 	})
 }

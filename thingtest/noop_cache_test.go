@@ -9,14 +9,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/burugo/thing"
 	"github.com/burugo/thing/common"
 	"github.com/burugo/thing/thingtest"
 )
 
 func TestNoOpCacheAlwaysMissesAndAcceptsWrites(t *testing.T) {
 	cache := thingtest.NewNoOpCache()
-	var _ thing.CacheClient = cache
 
 	ctx := context.Background()
 	err := cache.Set(ctx, "key", "value", time.Minute)

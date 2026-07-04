@@ -89,7 +89,7 @@ func TestGetTableInfoScopesPostgresMetadataByResolvedOID(t *testing.T) {
 	}
 	defer db.Close()
 
-	info, err := (&PostgreSQLIntrospector{DB: db}).GetTableInfo(context.Background(), "tenant.users")
+	info, err := (&introspector{DB: db}).GetTableInfo(context.Background(), "tenant.users")
 	if err != nil {
 		t.Fatalf("GetTableInfo returned error: %v", err)
 	}

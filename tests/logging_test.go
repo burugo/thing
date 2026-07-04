@@ -51,6 +51,17 @@ func TestDebugLoggingEmitsSQLLogs(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, buf.String(), "DB Exec:")
 	require.Contains(t, buf.String(), "INSERT INTO users")
+	require.Contains(t, buf.String(), "arg_count=2")
+	require.NotContains(t, buf.String(), "Debug")
+	require.NotContains(t, buf.String(), "debug@example.com")
+}
+
+func TestConfigureWithConfigNilCacheUsesDefaultLocalCache(t *testing.T) {
+	dbAdapter, _, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	require.NoError(t, thing.ConfigureWithConfig(thing.Config{DB: dbAdapter}))
+	require.NotNil(t, thing.Cache())
 }
 
 func TestSilentLoggingSuppressesWarnings(t *testing.T) {
@@ -96,6 +107,7 @@ func TestConfigureWithConfigAppliesLoggerAndLogLevel(t *testing.T) {
 	_, err := dbAdapter.Exec(context.Background(), "INSERT INTO users (name, email) VALUES (?, ?)", "Config", "config@example.com")
 	require.NoError(t, err)
 	require.Contains(t, buf.String(), "DB Exec:")
+	require.Contains(t, buf.String(), "arg_count=2")
 }
 
 func TestCheckQueryMatchParseFailureHiddenAtWarn(t *testing.T) {
@@ -172,8 +184,8 @@ func TestCheckQueryMatchParseFailureLogsAtDebugNotError(t *testing.T) {
 	require.NoError(t, thingUser.Save(user))
 
 	logs := buf.String()
-	require.Contains(t, logs, "CheckQueryMatch")
-	require.NotContains(t, logs, "ERROR CheckQueryMatch")
+	require.Contains(t, logs, "query match")
+	require.NotContains(t, logs, "ERROR: query match")
 }
 
 func TestSQLErrorLoggingOmitsSQLAndArgs(t *testing.T) {

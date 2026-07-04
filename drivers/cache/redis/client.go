@@ -93,7 +93,7 @@ func NewClient(redisCli *redislib.Client, opts *Options) (thing.CacheClient, err
 		}
 	}
 
-	log.Println("Redis cache client initialized successfully.")
+	log.Infof("redis cache client initialized successfully")
 	return &client{redisClient: rdb, counters: make(map[string]int), createdInternally: createdInternally}, nil
 }
 
@@ -152,7 +152,7 @@ func (c *client) GetModel(ctx context.Context, key string, dest interface{}) err
 
 	// Unmarshal using Gob (similar to unmarshalFromMockWithGob)
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.IsNil() {
+	if destVal.Kind() != reflect.Pointer || destVal.IsNil() {
 		return fmt.Errorf("GetModel: dest must be a non-nil pointer, got %T", dest)
 	}
 	destElem := destVal.Elem()
@@ -168,7 +168,7 @@ func (c *client) GetModel(ctx context.Context, key string, dest interface{}) err
 		// was directly Gob-encoded. Try decoding directly into dest if it's not a struct.
 		// This is a fallback for non-map Gob data that might be stored by SetQueryIDs/SetCount if they use Gob directly.
 		// However, for SetModel, we expect a map.
-		log.Printf("WARN: GetModel failed to decode Gob to map for key '%s', trying direct decode: %v. Data len: %d", key, err, len(val))
+		log.Warnf("GetModel failed to decode Gob to map for key '%s', trying direct decode: %v. Data len: %d", key, err, len(val))
 
 		// Attempt direct Gob decode into dest if it's not a map that GetModel typically expects.
 		// This makes GetModel more versatile if other methods (like SetCount) use Gob directly.
@@ -176,7 +176,7 @@ func (c *client) GetModel(ctx context.Context, key string, dest interface{}) err
 		buf.Write(val)
 		decoder = gob.NewDecoder(buf)
 		if directDecodeErr := decoder.Decode(dest); directDecodeErr != nil {
-			log.Printf("ERROR: GetModel direct Gob decode also failed for key '%s': %v", key, directDecodeErr)
+			log.Errorf("GetModel direct Gob decode also failed for key '%s': %v", key, directDecodeErr)
 			return fmt.Errorf("redis Gob Unmarshal error for key '%s' (map decode error: %v, direct decode error: %w)", key, err, directDecodeErr)
 		}
 		// If direct decode succeeded, return.
@@ -206,13 +206,18 @@ func (c *client) GetModel(ctx context.Context, key string, dest interface{}) err
 						field.SetInt(numericVal)
 					case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 						if numericVal < 0 {
-							log.Printf("WARN: GetModel: trying to set negative value %d to unsigned field %s", numericVal, k)
-							// Potentially set to 0 or error, for now, let it be set (may panic or wrap around)
+							log.Warnf("GetModel: trying to set negative value %d to unsigned field %s", numericVal, k)
+							continue
 						}
-						field.SetUint(uint64(numericVal))
+						uintVal := uint64(numericVal)
+						if field.OverflowUint(uintVal) {
+							log.Warnf("GetModel: unsigned value %d overflows field %s", uintVal, k)
+							continue
+						}
+						field.SetUint(uintVal)
 					}
 				}
-				log.Printf("WARN: GetModel: Unhandled type mismatch for field %s: map type %T, struct field type %s", k, v, field.Type())
+				log.Warnf("GetModel: Unhandled type mismatch for field %s: map type %T, struct field type %s", k, v, field.Type())
 			}
 		}
 	}
@@ -243,8 +248,19 @@ func (c *client) MGetModel(ctx context.Context, keys []string, dests []interface
 		}
 		return errs
 	}
+	if len(vals) != len(keys) {
+		c.incrementCounter("MGetModelError")
+		for i := range errs {
+			errs[i] = fmt.Errorf("redis MGet returned %d values for %d keys", len(vals), len(keys))
+		}
+		return errs
+	}
 
 	for i, val := range vals {
+		//nolint:gosec // len(vals), len(keys), and len(dests) are checked above.
+		key := keys[i]
+		//nolint:gosec // len(vals), len(keys), and len(dests) are checked above.
+		dest := dests[i]
 		if val == nil {
 			c.incrementCounter("GetModelMiss")
 			errs[i] = common.ErrNotFound
@@ -259,20 +275,20 @@ func (c *client) MGetModel(ctx context.Context, keys []string, dests []interface
 			b = v
 		default:
 			c.incrementCounter("GetModelError")
-			errs[i] = fmt.Errorf("redis MGet: unexpected type %T for key '%s'", val, keys[i])
+			errs[i] = fmt.Errorf("redis MGet: unexpected type %T for key '%s'", val, key)
 			continue
 		}
 
 		c.incrementCounter("GetModelHit")
 
-		destVal := reflect.ValueOf(dests[i])
-		if destVal.Kind() != reflect.Ptr || destVal.IsNil() {
-			errs[i] = fmt.Errorf("MGetModel: dest[%d] must be a non-nil pointer, got %T", i, dests[i])
+		destVal := reflect.ValueOf(dest)
+		if destVal.Kind() != reflect.Pointer || destVal.IsNil() {
+			errs[i] = fmt.Errorf("MGetModel: dest[%d] must be a non-nil pointer, got %T", i, dest)
 			continue
 		}
 		destElem := destVal.Elem()
 		if destElem.Kind() != reflect.Struct {
-			errs[i] = fmt.Errorf("MGetModel: dest[%d] must point to a struct, got %T", i, dests[i])
+			errs[i] = fmt.Errorf("MGetModel: dest[%d] must point to a struct, got %T", i, dest)
 			continue
 		}
 
@@ -283,8 +299,8 @@ func (c *client) MGetModel(ctx context.Context, keys []string, dests []interface
 			buf.Reset()
 			buf.Write(b)
 			decoder = gob.NewDecoder(buf)
-			if directDecodeErr := decoder.Decode(dests[i]); directDecodeErr != nil {
-				errs[i] = fmt.Errorf("redis Gob Unmarshal error for key '%s': %w", keys[i], directDecodeErr)
+			if directDecodeErr := decoder.Decode(dest); directDecodeErr != nil {
+				errs[i] = fmt.Errorf("redis Gob Unmarshal error for key '%s': %w", key, directDecodeErr)
 			}
 			continue
 		}
@@ -310,7 +326,14 @@ func (c *client) MGetModel(ctx context.Context, keys []string, dests []interface
 						case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 							field.SetInt(numericVal)
 						case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-							field.SetUint(uint64(numericVal)) //nolint:gosec // overflow acceptable for ORM field mapping
+							if numericVal < 0 {
+								continue
+							}
+							uintVal := uint64(numericVal)
+							if field.OverflowUint(uintVal) {
+								continue
+							}
+							field.SetUint(uintVal)
 						}
 					}
 				}
@@ -325,14 +348,14 @@ func (c *client) SetModel(ctx context.Context, key string, model interface{}, fi
 	c.incrementCounter("SetModel")
 
 	val := reflect.ValueOf(model)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
 	if val.Kind() != reflect.Struct {
 		// If it's not a struct, we might be trying to cache a simple type (e.g. from SetCount via mock client pattern)
 		// For Redis, we can Gob encode it directly. Client of GetModel needs to be aware.
-		log.Printf("WARN: SetModel called with non-struct type %T for key '%s'. Attempting direct Gob encode.", model, key)
+		log.Warnf("SetModel called with non-struct type %T for key '%s'. Attempting direct Gob encode.", model, key)
 		var buf bytes.Buffer
 		encoder := gob.NewEncoder(&buf)
 		if err := encoder.Encode(model); err != nil {
@@ -351,7 +374,7 @@ func (c *client) SetModel(ctx context.Context, key string, model interface{}, fi
 		if fieldVal.IsValid() && fieldVal.CanInterface() {
 			dataMap[fieldName] = fieldVal.Interface()
 		} else {
-			log.Printf("WARN: SetModel: Field '%s' not found or not exportable in type %s for key '%s'", fieldName, val.Type().Name(), key)
+			log.Warnf("SetModel: Field '%s' not found or not exportable in type %s for key '%s'", fieldName, val.Type().Name(), key)
 		}
 	}
 
@@ -477,7 +500,7 @@ func (c *client) Expire(ctx context.Context, key string, expiration time.Duratio
 	}
 	if !success {
 		// Key does not exist or timeout could not be set
-		log.Printf("WARN: Redis Expire failed for key '%s' - key may not exist", key)
+		log.Warnf("Redis Expire failed for key '%s' - key may not exist", key)
 	}
 	return nil
 }
@@ -497,7 +520,7 @@ func (c *client) DeleteByPrefix(ctx context.Context, prefix string) error {
 		var err error
 		keys, cursor, err = c.redisClient.Scan(ctx, cursor, matchPattern, scanCount).Result()
 		if err != nil {
-			log.Printf("ERROR: Redis SCAN error during DeleteByPrefix (prefix: %s): %v", prefix, err)
+			log.Errorf("Redis SCAN error during DeleteByPrefix (prefix: %s): %v", prefix, err)
 			return fmt.Errorf("redis SCAN error for prefix '%s': %w", prefix, err)
 		}
 
@@ -513,14 +536,14 @@ func (c *client) DeleteByPrefix(ctx context.Context, prefix string) error {
 
 	// If keys were found, delete them
 	if len(keysToDelete) > 0 {
-		log.Printf("REDIS CACHE: Deleting %d keys with prefix '%s'", len(keysToDelete), prefix)
+		log.Debugf("Redis cache deleting %d keys with prefix '%s'", len(keysToDelete), prefix)
 		err := c.redisClient.Del(ctx, keysToDelete...).Err()
 		if err != nil && err != redislib.Nil {
-			log.Printf("ERROR: Redis DEL error during DeleteByPrefix (prefix: %s): %v", prefix, err)
+			log.Errorf("Redis DEL error during DeleteByPrefix (prefix: %s): %v", prefix, err)
 			return fmt.Errorf("redis DEL error for prefix '%s': %w", prefix, err)
 		}
 	} else {
-		log.Printf("REDIS CACHE: No keys found matching prefix '%s' to delete", prefix)
+		log.Debugf("Redis cache found no keys matching prefix '%s' to delete", prefix)
 	}
 
 	return nil

@@ -39,6 +39,12 @@ type UserRole struct {
 func main() {
 	ctx := context.Background()
 	log.Println("--- Relationships Example ---")
+	var fatalErr error
+	defer func() {
+		if fatalErr != nil {
+			log.Fatal(fatalErr)
+		}
+	}()
 
 	// --- Thing ORM Initialization Patterns ---
 	// 1. Use default local (in-memory) cache (no Redis required):
@@ -51,7 +57,8 @@ func main() {
 	// --- DB Setup (SQLite in-memory) ---
 	db, err := sqlite.NewSQLiteAdapter(":memory:")
 	if err != nil {
-		log.Fatalf("Failed to initialize DB: %v", err)
+		fatalErr = fmt.Errorf("failed to initialize DB: %w", err)
+		return
 	}
 	defer db.Close()
 
@@ -61,7 +68,8 @@ func main() {
 	CREATE TABLE roles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created_at DATETIME, updated_at DATETIME, deleted BOOLEAN DEFAULT FALSE);
 	CREATE TABLE user_roles (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role_id INTEGER, created_at DATETIME, updated_at DATETIME, deleted BOOLEAN DEFAULT FALSE);`)
 	if err != nil {
-		log.Fatalf("Failed to create tables: %v", err)
+		fatalErr = fmt.Errorf("failed to create tables: %w", err)
+		return
 	}
 
 	// --- ORM Setup (demonstrate in-memory cache fallback) ---
@@ -88,7 +96,8 @@ func main() {
 	books := bookThing.Query(thing.QueryParams{Where: "user_id = ?", Args: []interface{}{user.ID}})
 	fetchedBooks, err := books.Fetch(0, 10)
 	if err != nil {
-		log.Fatal(err)
+		fatalErr = err
+		return
 	}
 	fmt.Printf("User's books: %+v\n", fetchedBooks)
 
@@ -96,7 +105,8 @@ func main() {
 	userRoles := userRoleThing.Query(thing.QueryParams{Where: "user_id = ?", Args: []interface{}{user.ID}})
 	fetchedUserRoles, err := userRoles.Fetch(0, 10)
 	if err != nil {
-		log.Fatal(err)
+		fatalErr = err
+		return
 	}
 	fmt.Printf("User's roles: %+v\n", fetchedUserRoles)
 
@@ -107,7 +117,8 @@ func main() {
 	roles := roleThing.Query(thing.QueryParams{Where: "id IN (?)", Args: []interface{}{roleIDs}})
 	fetchedRoles, err := roles.Fetch(0, 10)
 	if err != nil {
-		log.Fatal(err)
+		fatalErr = err
+		return
 	}
 	fmt.Printf("Roles: %+v\n", fetchedRoles)
 

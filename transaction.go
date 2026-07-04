@@ -239,9 +239,6 @@ func invalidateTableCachesWithCache(ctx context.Context, cacheClient CacheClient
 		if err := deleter.DeleteByPrefix(ctx, tableName+":"); err != nil && firstErr == nil {
 			firstErr = err
 		}
-	} else {
-		// No portable object-cache prefix operation exists on CacheClient. Delete
-		// nothing here rather than pretending object cache was cleared.
 	}
 	return firstErr
 }

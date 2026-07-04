@@ -20,16 +20,11 @@ import (
 	log "github.com/burugo/thing/internal/logging"
 	"github.com/burugo/thing/internal/schema" // Import internal cache package
 	"github.com/burugo/thing/internal/utils"
-	// "thing/internal/helpers" // Removed import
 )
 
 func init() {
 	gob.Register(time.Time{})
 }
-
-// --- Cache Constants ---
-// Represents a non-existent entry in the cache - moved to common/errors.go
-// const NoneResult = "NoneResult" // Migrated
 
 // Lock duration constants for cache locking
 const (
@@ -38,16 +33,12 @@ const (
 	LockMaxRetries = 5
 )
 
-// Global instance of the lock manager for cache keys.
-// Defined here to avoid import cycles.
-// var GlobalCacheKeyLocker = NewCacheKeyLockManagerInternal()
-
 // --- Cache Helpers ---
 
 // WithLock acquires a lock, executes the action, and releases the lock.
 func WithLock(ctx context.Context, cache CacheClient, lockKey string, action func(ctx context.Context) error) error {
 	if cache == nil {
-		log.Printf("Warning: Proceeding without lock for key '%s', cache client is nil", lockKey)
+		log.Warnf("Proceeding without lock for key '%s', cache client is nil", lockKey)
 		return action(ctx)
 	}
 	var acquired bool
@@ -62,7 +53,7 @@ func WithLock(ctx context.Context, cache CacheClient, lockKey string, action fun
 		}
 		select {
 		case <-ctx.Done():
-			log.Printf("Context canceled while waiting for lock: %s", lockKey)
+			log.Warnf("context canceled while waiting for lock: %s", lockKey)
 			return ctx.Err()
 		case <-time.After(LockRetryDelay):
 			// Retry
@@ -74,7 +65,7 @@ func WithLock(ctx context.Context, cache CacheClient, lockKey string, action fun
 	defer func() {
 		releaseErr := cache.ReleaseLock(ctx, lockKey)
 		if releaseErr != nil {
-			log.Printf("Warning: Failed to release lock '%s': %v", lockKey, releaseErr)
+			log.Warnf("Failed to release lock '%s': %v", lockKey, releaseErr)
 		}
 	}()
 	return action(ctx)
@@ -84,7 +75,7 @@ func WithLock(ctx context.Context, cache CacheClient, lockKey string, action fun
 func GenerateQueryHash(params QueryParams) string {
 	paramsJson, err := json.Marshal(params)
 	if err != nil {
-		log.Printf("ERROR: Failed to marshal query params for hash: %v", err)
+		log.Errorf("Failed to marshal query params for hash: %v", err)
 		return fmt.Sprintf("error_hash_%d", time.Now().UnixNano())
 	}
 	hasher := fnv.New64a()
@@ -111,11 +102,11 @@ func GenerateCacheKey(prefix, tableName string, params QueryParams) string {
 // Note: This is now a Thing[T] method.
 func (t *Thing[T]) ClearCacheByID(ctx context.Context, id int64) error {
 	cacheKey := generateCacheKey(t.info.TableName, id) // Use the helper function
-	log.Printf("CACHE DEL MODEL: Key: %s", cacheKey)
+	log.Debugf("CACHE DEL MODEL: Key: %s", cacheKey)
 	err := t.cache.DeleteModel(ctx, cacheKey)
 	if err != nil {
 		// Log the error but don't necessarily fail the operation if cache delete fails
-		log.Printf("Warning: Failed to delete model cache for key %s: %v", cacheKey, err)
+		log.Warnf("Failed to delete model cache for key %s: %v", cacheKey, err)
 		// Optionally return the error if cache clearing is critical
 		// return fmt.Errorf("failed to clear cache for key %s: %w", cacheKey, err)
 	}
@@ -133,7 +124,7 @@ func (t *Thing[T]) InvalidateQueryCaches(ctx context.Context) error {
 	var firstErr error
 	for _, key := range keys {
 		if err := t.cache.Delete(ctx, key); err != nil && !errors.Is(err, common.ErrNotFound) {
-			log.Printf("WARN: Failed to delete query cache key %s: %v", key, err)
+			log.Warnf("Failed to delete query cache key %s: %v", key, err)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -161,20 +152,20 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 	}
 	id := model.GetID()
 	if id == 0 {
-		log.Printf("WARN: invalidateAffectedQueryCaches skipped for model with zero ID")
+		log.Warnf("invalidateAffectedQueryCaches skipped for model with zero ID")
 		return
 	}
 	tableName := t.info.TableName
 
 	// --- Use valueIndex/fieldIndex for more precise cache invalidation ---
 	modelVal := reflect.ValueOf(model)
-	if modelVal.Kind() == reflect.Ptr {
+	if modelVal.Kind() == reflect.Pointer {
 		modelVal = modelVal.Elem()
 	}
 	modelType := modelVal.Type()
 	info, err := schema.GetCachedModelInfo(modelType)
 	if err != nil {
-		log.Printf("ERROR: Failed to get model metadata for cache invalidation: %v", err)
+		log.Errorf("Failed to get model metadata for cache invalidation: %v", err)
 		return
 	}
 	changedColumns := changedModelColumns(info, model, originalModel)
@@ -188,13 +179,10 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 		if f.IgnoreInDiff {
 			continue
 		}
-		// log.Printf("[DEBUG] cache.go: field=%s, Index=%v, modelVal.Type=%v", f.DBColumn, f.Index, modelVal.Type())
 		if modelVal.Kind() != reflect.Struct || len(f.Index) == 0 {
-			// log.Printf("WARN: field %s has empty index, cannot check for match", f.GoName)
 			continue
 		}
 		if f.Index[0] >= modelVal.NumField() {
-			// log.Printf("WARN: field %s has Index[0] out of bounds. Index=%v, modelNumFields=%d", f.GoName, f.Index, modelVal.NumField())
 			continue
 		}
 
@@ -208,11 +196,8 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 	queryCacheKeys := invCtx.CacheKeys
 
 	if len(queryCacheKeys) == 0 {
-		// log.Printf("DEBUG: No query caches registered for table '%s', skipping cache update for ID %d", tableName, id)
 		return
 	}
-
-	// log.Printf("DEBUG: Found %d potential query caches to update for table '%s' (isDelete=%v) for ID %d", len(queryCacheKeys), tableName, isDelete, id)
 
 	// --- Phase 1: Gather Tasks ---
 	tasks := make([]cacheTask, 0, len(queryCacheKeys))
@@ -221,13 +206,13 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 		isListKey := strings.HasPrefix(cacheKey, "list:")
 		isCountKey := strings.HasPrefix(cacheKey, "count:") || strings.HasPrefix(cacheKey, "count_precise:")
 		if !isListKey && !isCountKey {
-			log.Printf("DEBUG: Skipping unknown cache key format in index: %s", cacheKey)
+			log.Debugf("Skipping unknown cache key format in index: %s", cacheKey)
 			continue
 		}
 
 		paramsInternal, found := invCtx.KeyToParams[cacheKey]
 		if !found {
-			log.Printf("DEBUG: QueryParams not found for registered cache key '%s'. Cannot perform cache update.", cacheKey)
+			log.Debugf("QueryParams not found for registered cache key '%s'. Cannot perform cache update.", cacheKey)
 			continue
 		}
 		paramsRoot := QueryParams{
@@ -243,14 +228,13 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 			// Only check if the model would have matched before deletion
 			matches, err := cache.CheckQueryMatchWithPredicate(model, t.info.TableName, t.info.ColumnToFieldMap, toInternalQueryParams(paramsRoot), cachedPred)
 			if err != nil {
-				log.Printf("DEBUG CheckQueryMatch Failed: Query check failed for deleted model, cache key '%s'. Deleting this cache entry due to error: %v", cacheKey, err)
+				log.Debugf("query match check failed for deleted model, cache key '%s'; deleting this cache entry: %v", cacheKey, err)
 				if delErr := t.cache.Delete(ctx, cacheKey); delErr != nil && !errors.Is(delErr, common.ErrNotFound) {
-					log.Printf("ERROR Failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
+					log.Errorf("failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
 				}
 				continue
 			}
 			if matches {
-				// log.Printf("DEBUG Gather Task (%s): Deleted item matched query. Needs Remove.", cacheKey)
 				tasks = append(tasks, cacheTask{
 					cacheKey:    cacheKey,
 					isListKey:   isListKey,
@@ -263,20 +247,20 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 			// Save/Update: check both current and original model
 			matchesCurrent, err := cache.CheckQueryMatchWithPredicate(model, t.info.TableName, t.info.ColumnToFieldMap, toInternalQueryParams(paramsRoot), cachedPred)
 			if err != nil {
-				log.Printf("DEBUG CheckQueryMatch Failed: Query check failed for cache key '%s'. Deleting this cache entry due to error: %v", cacheKey, err)
+				log.Debugf("query match check failed for cache key '%s'; deleting this cache entry: %v", cacheKey, err)
 				if delErr := t.cache.Delete(ctx, cacheKey); delErr != nil && !errors.Is(delErr, common.ErrNotFound) {
-					log.Printf("ERROR Failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
+					log.Errorf("failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
 				}
 				continue
 			}
 			matchesOriginal := false
 			originalReflect := reflect.ValueOf(originalModel)
-			if !isCreate && originalReflect.Kind() == reflect.Ptr && !originalReflect.IsNil() {
+			if !isCreate && originalReflect.Kind() == reflect.Pointer && !originalReflect.IsNil() {
 				matchesOriginal, err = cache.CheckQueryMatchWithPredicate(originalModel, t.info.TableName, t.info.ColumnToFieldMap, toInternalQueryParams(paramsRoot), cachedPred)
 				if err != nil {
-					log.Printf("DEBUG CheckQueryMatch Failed: Query check failed for original model, cache key '%s'. Deleting this cache entry due to error: %v", cacheKey, err)
+					log.Debugf("query match check failed for original model, cache key '%s'; deleting this cache entry: %v", cacheKey, err)
 					if delErr := t.cache.Delete(ctx, cacheKey); delErr != nil && !errors.Is(delErr, common.ErrNotFound) {
-						log.Printf("ERROR Failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
+						log.Errorf("failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
 					}
 					continue
 				}
@@ -292,7 +276,6 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 				needsRemove = true
 			}
 			if needsAdd || needsRemove {
-				// log.Printf("DEBUG Gather Task (%s): Action determined: Add=%v, Remove=%v", cacheKey, needsAdd, needsRemove)
 				tasks = append(tasks, cacheTask{
 					cacheKey:    cacheKey,
 					isListKey:   isListKey,
@@ -305,11 +288,8 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 	}
 
 	if len(tasks) == 0 {
-		// log.Printf("DEBUG: No actual cache updates required for ID %d after checks.", id)
 		return
 	}
-
-	// log.Printf("DEBUG: Processing %d cache update tasks for ID %d.", len(tasks), id)
 
 	// --- Phase 2: Simulated Batch Read ---
 	initialListValues := make(map[string][]int64)
@@ -323,7 +303,7 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 			if _, exists := initialListValues[task.cacheKey]; !exists && readErrors[task.cacheKey] == nil {
 				cachedIDs, err := t.cache.GetQueryIDs(ctx, task.cacheKey)
 				if err != nil && !errors.Is(err, common.ErrNotFound) {
-					log.Printf("ERROR: Failed to read initial list cache for key %s: %v", task.cacheKey, err)
+					log.Errorf("Failed to read initial list cache for key %s: %v", task.cacheKey, err)
 					readErrors[task.cacheKey] = err
 					initialListValues[task.cacheKey] = nil
 				} else {
@@ -335,7 +315,6 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 					default:
 						initialListValues[task.cacheKey] = cachedIDs
 					}
-					// log.Printf("DEBUG Read (%s): Read initial list (size %d).", task.cacheKey, len(initialListValues[task.cacheKey]))
 				}
 			}
 		}
@@ -360,33 +339,26 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 				}
 			} else if task.needsRemove {
 				changed = true
-				// log.Printf("DEBUG Compute (%s): Needs Remove (due to query mismatch, soft delete, or delete op). Marking changed.", task.cacheKey)
 			}
 			if changed {
 				writesNeeded[task.cacheKey] = struct{}{}
-				// log.Printf("DEBUG Compute (%s): Identified list invalidation needed.", task.cacheKey)
 			}
 		} else if task.isCountKey {
 			if task.needsAdd || task.needsRemove {
 				writesNeeded[task.cacheKey] = struct{}{}
-				// log.Printf("DEBUG Compute (%s): Identified count invalidation needed.", task.cacheKey)
 			}
 		}
 	}
 
 	// --- Phase 4: Conditional Batch Write (with Locking) ---
 	if len(writesNeeded) == 0 {
-		// log.Printf("DEBUG: No actual cache writes required for ID %d after computation.", id)
 		return
 	}
 
-	// log.Printf("DEBUG: Attempting to write %d cache updates for ID %d.", len(writesNeeded), id)
 	locker := cache.GlobalCacheKeyLocker
 
 	for key := range writesNeeded {
-		// log.Printf("DEBUG Write (%s): Acquiring lock...", key)
 		locker.Lock(key)
-		// log.Printf("DEBUG Write (%s): Acquired lock.", key)
 
 		var writeErr error
 		// List and count query caches are both invalidated instead of patched in place.
@@ -395,25 +367,21 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 			// Key deleted; it will be re-registered on next Fetch.
 			// CacheIndex cleanup happens via periodic GC to avoid premature deregistration.
 		} else if errors.Is(writeErr, common.ErrNotFound) {
-			// log.Printf("DEBUG Write (%s): Query cache key not found during invalidation (already gone?).", key)
 			writeErr = nil
 		}
 
-		// log.Printf("DEBUG Write (%s): Releasing lock...", key)
 		locker.Unlock(key)
-		// log.Printf("DEBUG Write (%s): Released lock.", key)
 
 		if writeErr != nil {
-			log.Printf("ERROR: Failed cache write for key %s: %v", key, writeErr)
+			log.Errorf("Failed cache write for key %s: %v", key, writeErr)
 			deleteErr := t.cache.Delete(ctx, key)
 			if deleteErr != nil {
-				log.Printf("ERROR: Failed to delete potentially corrupted cache key %s after write error: %v", key, deleteErr)
+				log.Errorf("Failed to delete potentially corrupted cache key %s after write error: %v", key, deleteErr)
 			} else {
-				log.Printf("INFO: Deleted potentially corrupted cache key %s after write error.", key)
+				log.Infof("deleted potentially corrupted cache key %s after write error", key)
 			}
 		}
 	}
-	// log.Printf("DEBUG: Completed cache update processing for ID %d.", id)
 }
 
 // --- Helper functions for list/count cache ---
@@ -431,14 +399,14 @@ func containsID(ids []int64, id int64) bool {
 func changedModelColumns[T Model](info *schema.ModelInfo, model T, originalModel T) map[string]bool {
 	changed := make(map[string]bool)
 	currentVal := reflect.ValueOf(model)
-	if currentVal.Kind() == reflect.Ptr {
+	if currentVal.Kind() == reflect.Pointer {
 		if currentVal.IsNil() {
 			return changed
 		}
 		currentVal = currentVal.Elem()
 	}
 	originalVal := reflect.ValueOf(originalModel)
-	if originalVal.Kind() == reflect.Ptr {
+	if originalVal.Kind() == reflect.Pointer {
 		if originalVal.IsNil() {
 			for _, f := range info.CompareFields {
 				if !f.IgnoreInDiff {
@@ -520,7 +488,6 @@ func determineCacheAction(isCreate, matchesOriginal, matchesCurrent bool, isKept
 	switch {
 	case !isKept:
 		// If item is soft-deleted, it always needs removal from standard caches.
-		// log.Printf("DEBUG Determine Action: Model is soft-deleted (KeepItem=false). Needs Removal.")
 		needsRemove = true
 		needsAdd = false
 		// Return early, soft-delete removal takes precedence
@@ -528,16 +495,13 @@ func determineCacheAction(isCreate, matchesOriginal, matchesCurrent bool, isKept
 	case isCreate:
 		if matchesCurrent {
 			needsAdd = true
-			// log.Printf("DEBUG Determine Action: Create matches query. Needs Add.")
 		}
 	default:
 		// Update
 		if matchesCurrent && !matchesOriginal {
 			needsAdd = true
-			// log.Printf("DEBUG Determine Action: Update now matches query (didn't before). Needs Add.")
 		} else if !matchesCurrent && matchesOriginal {
 			needsRemove = true
-			// log.Printf("DEBUG Determine Action: Update no longer matches query (did before). Needs Remove.")
 		}
 		// If match status didn't change (both true or both false), neither add nor remove is needed.
 	}
@@ -729,7 +693,7 @@ func (m *localCache) GetModel(ctx context.Context, key string, dest interface{})
 	}
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.IsNil() {
+	if destVal.Kind() != reflect.Pointer || destVal.IsNil() {
 		return fmt.Errorf("localCache.GetModel: dest must be a non-nil pointer, got %T", dest)
 	}
 	destElem := destVal.Elem()
@@ -739,11 +703,7 @@ func (m *localCache) GetModel(ctx context.Context, key string, dest interface{})
 		return common.ErrCacheNoneResult
 	}
 
-	dataMap, mapOK, err := localCacheModelMap(raw)
-	if err != nil {
-		m.incrCounter("GetModelError")
-		return err
-	}
+	dataMap, mapOK := localCacheModelMap(raw)
 	if !mapOK {
 		if err := setCachedValue(destVal.Elem(), raw); err != nil {
 			m.incrCounter("GetModelError")
@@ -758,14 +718,14 @@ func (m *localCache) GetModel(ctx context.Context, key string, dest interface{})
 			field := destElem.FieldByName(k)
 			if field.IsValid() && field.CanSet() {
 				if err := setCachedValue(field, v); err != nil {
-					log.Printf("WARN: localCache.GetModel: Unhandled type mismatch for field %s: map type %T, struct field type %s: %v", k, v, field.Type(), err)
+					log.Warnf("localCache.GetModel: Unhandled type mismatch for field %s: map type %T, struct field type %s: %v", k, v, field.Type(), err)
 				}
 			}
 		}
 	} else {
 		// Decoded to map, but dest is not a struct - this case should ideally not happen if GetModel is for structs.
 		// But if it was a simple type that somehow got wrapped in a map by SetModel, this is an issue.
-		log.Printf("WARN: localCache.GetModel: decoded Gob to map, but dest is %s, not a struct. Key: %s", destElem.Kind(), key)
+		log.Warnf("localCache.GetModel: decoded Gob to map, but dest is %s, not a struct. Key: %s", destElem.Kind(), key)
 		// We might need to return an error here or try to extract a single value if map has one key.
 		// For now, if map decode succeeded but dest isn't struct, it's a state mismatch.
 		return fmt.Errorf("localCache.GetModel: inconsistent state for key '%s', decoded to map but dest is not struct", key)
@@ -795,7 +755,7 @@ func (m *localCache) SetModel(ctx context.Context, key string, model interface{}
 	m.incrCounter("SetModel")
 
 	val := reflect.ValueOf(model)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 
@@ -806,18 +766,18 @@ func (m *localCache) SetModel(ctx context.Context, key string, model interface{}
 			if fieldVal.IsValid() && fieldVal.CanInterface() {
 				cloned, err := utils.CloneForCache(fieldVal.Interface())
 				if err != nil {
-					return m.setModelWithGobFallback(ctx, key, model, fieldsToCache, expiration, err)
+					return m.setModelWithGobFallback(key, model, fieldsToCache, expiration, err)
 				}
 				dataMap[fieldName] = cloned
 			} else {
-				log.Printf("WARN: localCache.SetModel: Field '%s' not found or not exportable in type %s for key '%s'", fieldName, val.Type().Name(), key)
+				log.Warnf("localCache.SetModel: Field '%s' not found or not exportable in type %s for key '%s'", fieldName, val.Type().Name(), key)
 			}
 		}
 		m.store.Store(key, dataMap)
 	} else {
 		cloned, err := utils.CloneForCache(model)
 		if err != nil {
-			return m.setModelWithGobFallback(ctx, key, model, fieldsToCache, expiration, err)
+			return m.setModelWithGobFallback(key, model, fieldsToCache, expiration, err)
 		}
 		m.store.Store(key, cloned)
 	}
@@ -836,10 +796,10 @@ func (m *localCache) SetModel(ctx context.Context, key string, model interface{}
 	return nil
 }
 
-func (m *localCache) setModelWithGobFallback(ctx context.Context, key string, model interface{}, fieldsToCache []string, expiration time.Duration, cloneErr error) error {
-	log.Printf("WARN: localCache.SetModel: falling back to Gob clone for key '%s': %v", key, cloneErr)
+func (m *localCache) setModelWithGobFallback(key string, model interface{}, fieldsToCache []string, expiration time.Duration, cloneErr error) error {
+	log.Warnf("localCache.SetModel: falling back to Gob clone for key '%s': %v", key, cloneErr)
 	val := reflect.ValueOf(model)
-	if val.Kind() == reflect.Ptr {
+	if val.Kind() == reflect.Pointer {
 		val = val.Elem()
 	}
 	var buf bytes.Buffer
@@ -868,21 +828,21 @@ func (m *localCache) setModelWithGobFallback(ctx context.Context, key string, mo
 	return nil
 }
 
-func localCacheModelMap(raw interface{}) (map[string]interface{}, bool, error) {
+func localCacheModelMap(raw interface{}) (map[string]interface{}, bool) {
 	if dataMap, ok := raw.(map[string]interface{}); ok {
-		return dataMap, true, nil
+		return dataMap, true
 	}
 	b, ok := raw.([]byte)
 	if !ok {
-		return nil, false, nil
+		return nil, false
 	}
 	var dataMap map[string]interface{}
 	buf := bytes.NewBuffer(b)
 	decoder := gob.NewDecoder(buf)
 	if err := decoder.Decode(&dataMap); err != nil {
-		return nil, false, nil
+		return nil, false
 	}
-	return dataMap, true, nil
+	return dataMap, true
 }
 
 func setCachedValue(dest reflect.Value, value interface{}) error {
@@ -1060,7 +1020,7 @@ func (m *localCache) ReleaseLock(ctx context.Context, lockKey string) error {
 		return ctx.Err()
 	default:
 		// Lock was not held, this is a warning but not an error
-		log.Printf("WARN: Attempted to release lock '%s' that was not held", lockKey)
+		log.Warnf("Attempted to release lock '%s' that was not held", lockKey)
 		return nil
 	}
 }

@@ -27,6 +27,7 @@ func (noOpCache) Delete(ctx context.Context, key string) error { return nil }
 func (noOpCache) GetModel(ctx context.Context, key string, dest interface{}) error {
 	return common.ErrNotFound
 }
+
 func (noOpCache) SetModel(ctx context.Context, key string, model interface{}, fieldsToCache []string, expiration time.Duration) error {
 	return nil
 }
@@ -35,6 +36,7 @@ func (noOpCache) DeleteModel(ctx context.Context, key string) error { return nil
 func (noOpCache) GetQueryIDs(ctx context.Context, queryKey string) ([]int64, error) {
 	return nil, common.ErrNotFound
 }
+
 func (noOpCache) SetQueryIDs(ctx context.Context, queryKey string, ids []int64, expiration time.Duration) error {
 	return nil
 }

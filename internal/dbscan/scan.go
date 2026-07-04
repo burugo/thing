@@ -57,7 +57,7 @@ func IsBasicType(t reflect.Type) bool {
 		return t.Elem().Kind() == reflect.Uint8
 	case reflect.Struct:
 		return t == timeType
-	case reflect.Ptr:
+	case reflect.Pointer:
 		return IsBasicType(t.Elem())
 	default:
 		return false

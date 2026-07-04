@@ -41,23 +41,23 @@ type CacheIndex struct {
 	// tableToQueryKeys maps table -> all registered list/count query cache keys.
 	tableToQueryKeys map[string]map[string]bool
 
-	// DependencyIndex maps table -> DB column -> cache keys for all query dependencies.
-	DependencyIndex map[string]map[string]map[string]bool
+	// dependencyIndex maps table -> DB column -> cache keys for all query dependencies.
+	dependencyIndex map[string]map[string]map[string]bool
 
 	// valueIndex maps table -> field -> value (as string) -> set of cache keys.
 	// Only for exact match ("=", "IN") queries. Used for efficient invalidation location.
 	// Example: valueIndex["users"]["user_id"]["42"] = {"list:users:hash1": true, ...}
 	valueIndex map[string]map[string]map[string]map[string]bool
 
-	// FieldIndex maps table -> field -> set of cache keys (for fallback, e.g. range queries)
-	// Example: FieldIndex["users"]["age"] = {"list:users:hash2": true, ...}
-	FieldIndex map[string]map[string]map[string]bool
+	// fieldIndex maps table -> field -> set of cache keys (for fallback, e.g. range queries)
+	// Example: fieldIndex["users"]["age"] = {"list:users:hash2": true, ...}
+	fieldIndex map[string]map[string]map[string]bool
 
-	// TableToFullTableListKeys records all list cache keys with empty where clause (i.e., full table cache)
-	TableToFullTableListKeys map[string]map[string]bool
+	// fullTableListKeys records all list cache keys with empty where clause (i.e., full table cache)
+	fullTableListKeys map[string]map[string]bool
 
-	// TableToFullTableCountKeys records all count/count_precise cache keys with empty where clause.
-	TableToFullTableCountKeys map[string]map[string]bool
+	// fullTableCountKeys records all count/count_precise cache keys with empty where clause.
+	fullTableCountKeys map[string]map[string]bool
 
 	unsupportedWhereWarnings map[string]bool
 
@@ -67,16 +67,16 @@ type CacheIndex struct {
 // NewCacheIndex creates and initializes a new CacheIndex.
 func NewCacheIndex() *CacheIndex {
 	return &CacheIndex{
-		keyToParams:               make(map[string]types.QueryParams),
-		keyToDependencies:         make(map[string]QueryDependencies),
-		keyToPredicate:            make(map[string]*queryPredicate),
-		tableToQueryKeys:          make(map[string]map[string]bool),
-		DependencyIndex:           make(map[string]map[string]map[string]bool),
-		valueIndex:                make(map[string]map[string]map[string]map[string]bool),
-		FieldIndex:                make(map[string]map[string]map[string]bool),
-		TableToFullTableListKeys:  make(map[string]map[string]bool),
-		TableToFullTableCountKeys: make(map[string]map[string]bool),
-		unsupportedWhereWarnings:  make(map[string]bool),
+		keyToParams:              make(map[string]types.QueryParams),
+		keyToDependencies:        make(map[string]QueryDependencies),
+		keyToPredicate:           make(map[string]*queryPredicate),
+		tableToQueryKeys:         make(map[string]map[string]bool),
+		dependencyIndex:          make(map[string]map[string]map[string]bool),
+		valueIndex:               make(map[string]map[string]map[string]map[string]bool),
+		fieldIndex:               make(map[string]map[string]map[string]bool),
+		fullTableListKeys:        make(map[string]map[string]bool),
+		fullTableCountKeys:       make(map[string]map[string]bool),
+		unsupportedWhereWarnings: make(map[string]bool),
 	}
 }
 
@@ -124,18 +124,18 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 
 	// --- 新增: 注册全表 list cache key ---
 	if params.Where == "" && strings.HasPrefix(cacheKey, "list:") {
-		if _, ok := idx.TableToFullTableListKeys[tableName]; !ok {
-			idx.TableToFullTableListKeys[tableName] = make(map[string]bool)
+		if _, ok := idx.fullTableListKeys[tableName]; !ok {
+			idx.fullTableListKeys[tableName] = make(map[string]bool)
 		}
-		idx.TableToFullTableListKeys[tableName][cacheKey] = true
+		idx.fullTableListKeys[tableName][cacheKey] = true
 	}
 
 	// --- 新增: 注册全表 count cache key ---
 	if params.Where == "" && (strings.HasPrefix(cacheKey, "count:") || strings.HasPrefix(cacheKey, "count_precise:")) {
-		if _, ok := idx.TableToFullTableCountKeys[tableName]; !ok {
-			idx.TableToFullTableCountKeys[tableName] = make(map[string]bool)
+		if _, ok := idx.fullTableCountKeys[tableName]; !ok {
+			idx.fullTableCountKeys[tableName] = make(map[string]bool)
 		}
-		idx.TableToFullTableCountKeys[tableName][cacheKey] = true
+		idx.fullTableCountKeys[tableName][cacheKey] = true
 	}
 
 	// --- 新增: 注册值级索引 ---
@@ -157,13 +157,13 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 
 	// --- 新增: 注册字段级索引 ---
 	for _, field := range whereFields {
-		if _, ok := idx.FieldIndex[tableName]; !ok {
-			idx.FieldIndex[tableName] = make(map[string]map[string]bool)
+		if _, ok := idx.fieldIndex[tableName]; !ok {
+			idx.fieldIndex[tableName] = make(map[string]map[string]bool)
 		}
-		if _, ok := idx.FieldIndex[tableName][field]; !ok {
-			idx.FieldIndex[tableName][field] = make(map[string]bool)
+		if _, ok := idx.fieldIndex[tableName][field]; !ok {
+			idx.fieldIndex[tableName][field] = make(map[string]bool)
 		}
-		idx.FieldIndex[tableName][field][cacheKey] = true
+		idx.fieldIndex[tableName][field][cacheKey] = true
 	}
 }
 
@@ -176,20 +176,20 @@ func (idx *CacheIndex) warnUnsupportedWhereLocked(tableName, where string, err e
 		return
 	}
 	idx.unsupportedWhereWarnings[warningKey] = true
-	log.Warnf("WARN: query cache for table %q cannot replay WHERE %q (%v); cache invalidation will fall back to table-level behavior. Recommended: use simple predicates and id IN (?); see usage-guide Improving Cache Utilization", tableName, where, err)
+	log.Warnf("query cache for table %q cannot replay WHERE %q (%v); cache invalidation will fall back to table-level behavior. Recommended: use simple predicates and id IN (?); see usage-guide Improving Cache Utilization", tableName, where, err)
 }
 
 func (idx *CacheIndex) addDependencyLocked(tableName, field, cacheKey string) {
 	if field == "" {
 		return
 	}
-	if _, ok := idx.DependencyIndex[tableName]; !ok {
-		idx.DependencyIndex[tableName] = make(map[string]map[string]bool)
+	if _, ok := idx.dependencyIndex[tableName]; !ok {
+		idx.dependencyIndex[tableName] = make(map[string]map[string]bool)
 	}
-	if _, ok := idx.DependencyIndex[tableName][field]; !ok {
-		idx.DependencyIndex[tableName][field] = make(map[string]bool)
+	if _, ok := idx.dependencyIndex[tableName][field]; !ok {
+		idx.dependencyIndex[tableName][field] = make(map[string]bool)
 	}
-	idx.DependencyIndex[tableName][field][cacheKey] = true
+	idx.dependencyIndex[tableName][field][cacheKey] = true
 }
 
 func buildQueryDependencies(whereFields []string, uncertainWhere bool, order string, isListKey bool) QueryDependencies {
@@ -223,7 +223,7 @@ func parseQueryForIndex(params types.QueryParams) (whereFields []string, uncerta
 	if err == nil {
 		return predicate.Fields(), false, predicate.ExactMatches()
 	}
-	return legacyExtractAllWhereFields(params), true, legacyParseExactMatchFields(params)
+	return legacyExtractAllWhereFields(params), true, legacyparseExactMatchFields(params)
 }
 
 // toIndexValueString converts an index value to string for use as a map key
@@ -266,10 +266,10 @@ func legacyExtractAllWhereFields(params types.QueryParams) []string {
 	return fields
 }
 
-// GetQueryParamsForKey returns the QueryParams associated with a given cache key.
+// getQueryParamsForKey returns the QueryParams associated with a given cache key.
 // It returns the QueryParams and true if the key was found, otherwise zero QueryParams and false.
 // It is safe for concurrent use.
-func (idx *CacheIndex) GetQueryParamsForKey(cacheKey string) (types.QueryParams, bool) {
+func (idx *CacheIndex) getQueryParamsForKey(cacheKey string) (types.QueryParams, bool) {
 	if cacheKey == "" {
 		return types.QueryParams{}, false
 	}
@@ -281,8 +281,8 @@ func (idx *CacheIndex) GetQueryParamsForKey(cacheKey string) (types.QueryParams,
 	return params, found
 }
 
-// GetQueryDependenciesForKey returns the parsed dependency metadata for a cache key.
-func (idx *CacheIndex) GetQueryDependenciesForKey(cacheKey string) (QueryDependencies, bool) {
+// getQueryDependenciesForKey returns the parsed dependency metadata for a cache key.
+func (idx *CacheIndex) getQueryDependenciesForKey(cacheKey string) (QueryDependencies, bool) {
 	if cacheKey == "" {
 		return QueryDependencies{}, false
 	}
@@ -294,8 +294,8 @@ func (idx *CacheIndex) GetQueryDependenciesForKey(cacheKey string) (QueryDepende
 	return deps, found
 }
 
-// GetCachedPredicate returns the pre-parsed query predicate for a cache key, if available.
-func (idx *CacheIndex) GetCachedPredicate(cacheKey string) *queryPredicate {
+// getCachedPredicate returns the pre-parsed query predicate for a cache key, if available.
+func (idx *CacheIndex) getCachedPredicate(cacheKey string) *queryPredicate {
 	if cacheKey == "" {
 		return nil
 	}
@@ -326,60 +326,30 @@ func (idx *CacheIndex) GetQueryKeysForTable(tableName string) []string {
 	return keys
 }
 
-// GetKeysByChangedFields returns cache keys registered as dependent on any changed field.
-func (idx *CacheIndex) GetKeysByChangedFields(table string, changedFields map[string]bool) []string {
-	if table == "" || len(changedFields) == 0 {
+// getKeysByChangedFields returns cache keys registered as dependent on any changed field.
+func (idx *CacheIndex) getKeysByChangedFields(changedFields map[string]bool) []string {
+	if len(changedFields) == 0 {
 		return nil
 	}
 
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	tableDeps, ok := idx.DependencyIndex[table]
-	if !ok {
-		return nil
-	}
 	keySet := make(map[string]bool)
-	for field := range changedFields {
-		for key := range tableDeps[field] {
+	for _, tableDeps := range idx.dependencyIndex {
+		for field := range changedFields {
+			for key := range tableDeps[field] {
+				keySet[key] = true
+			}
+		}
+		for key := range tableDeps[uncertainDependencyField] {
 			keySet[key] = true
 		}
-	}
-	for key := range tableDeps[uncertainDependencyField] {
-		keySet[key] = true
 	}
 
 	keys := make([]string, 0, len(keySet))
 	for key := range keySet {
 		keys = append(keys, key)
-	}
-	return keys
-}
-
-// GetKeysByFieldIndex returns all cache keys from the FieldIndex for the given table and candidate fields.
-// This method holds the RLock to prevent data races with concurrent RegisterQuery writes.
-func (idx *CacheIndex) GetKeysByFieldIndex(table string, candidateFields map[string]bool) []string {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-
-	fieldMap, ok := idx.FieldIndex[table]
-	if !ok {
-		return nil
-	}
-	keySet := make(map[string]bool)
-	for col := range candidateFields {
-		if keyMap, ok := fieldMap[col]; ok {
-			for k := range keyMap {
-				keySet[k] = true
-			}
-		}
-	}
-	if len(keySet) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(keySet))
-	for k := range keySet {
-		keys = append(keys, k)
 	}
 	return keys
 }
@@ -421,8 +391,8 @@ func (idx *CacheIndex) GetInvalidationContext(tableName string, fieldValues map[
 		}
 	}
 
-	// 2. FieldIndex: range/other queries
-	if fieldMap, ok := idx.FieldIndex[tableName]; ok {
+	// 2. fieldIndex: range/other queries
+	if fieldMap, ok := idx.fieldIndex[tableName]; ok {
 		for col := range candidateColumns {
 			if keyMap, ok := fieldMap[col]; ok {
 				for k := range keyMap {
@@ -433,21 +403,21 @@ func (idx *CacheIndex) GetInvalidationContext(tableName string, fieldValues map[
 	}
 
 	// 3. Full table list keys
-	if m, ok := idx.TableToFullTableListKeys[tableName]; ok {
+	if m, ok := idx.fullTableListKeys[tableName]; ok {
 		for k := range m {
 			keySet[k] = struct{}{}
 		}
 	}
 
 	// 4. Full table count keys
-	if m, ok := idx.TableToFullTableCountKeys[tableName]; ok {
+	if m, ok := idx.fullTableCountKeys[tableName]; ok {
 		for k := range m {
 			keySet[k] = struct{}{}
 		}
 	}
 
-	// 5. DependencyIndex: keys by changed fields
-	if tableDeps, ok := idx.DependencyIndex[tableName]; ok {
+	// 5. dependencyIndex: keys by changed fields
+	if tableDeps, ok := idx.dependencyIndex[tableName]; ok {
 		for field := range candidateColumns {
 			for key := range tableDeps[field] {
 				keySet[key] = struct{}{}
@@ -491,7 +461,7 @@ func (idx *CacheIndex) GetInvalidationContext(tableName string, fieldValues map[
 // Primarily useful for testing purposes to ensure test isolation.
 func ResetGlobalCacheIndex() {
 	GlobalCacheIndex = NewCacheIndex()
-	log.Println("DEBUG: Global Cache Index Reset") // Add log for visibility
+	log.Debugf("Global Cache Index Reset") // Add log for visibility
 }
 
 // GetAllRegisteredKeys returns all cache keys currently tracked in the index.
@@ -533,8 +503,8 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 		}
 	}
 
-	// Remove from DependencyIndex
-	for table, fieldMap := range idx.DependencyIndex {
+	// Remove from dependencyIndex
+	for table, fieldMap := range idx.dependencyIndex {
 		for field, keys := range fieldMap {
 			delete(keys, cacheKey)
 			if len(keys) == 0 {
@@ -542,7 +512,7 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 			}
 		}
 		if len(fieldMap) == 0 {
-			delete(idx.DependencyIndex, table)
+			delete(idx.dependencyIndex, table)
 		}
 	}
 
@@ -564,8 +534,8 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 		}
 	}
 
-	// Remove from FieldIndex
-	for table, fieldMap := range idx.FieldIndex {
+	// Remove from fieldIndex
+	for table, fieldMap := range idx.fieldIndex {
 		for field, keys := range fieldMap {
 			delete(keys, cacheKey)
 			if len(keys) == 0 {
@@ -573,38 +543,38 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 			}
 		}
 		if len(fieldMap) == 0 {
-			delete(idx.FieldIndex, table)
+			delete(idx.fieldIndex, table)
 		}
 	}
 
-	// Remove from TableToFullTableListKeys
-	for table, keys := range idx.TableToFullTableListKeys {
+	// Remove from fullTableListKeys
+	for table, keys := range idx.fullTableListKeys {
 		delete(keys, cacheKey)
 		if len(keys) == 0 {
-			delete(idx.TableToFullTableListKeys, table)
+			delete(idx.fullTableListKeys, table)
 		}
 	}
 
-	// Remove from TableToFullTableCountKeys
-	for table, keys := range idx.TableToFullTableCountKeys {
+	// Remove from fullTableCountKeys
+	for table, keys := range idx.fullTableCountKeys {
 		delete(keys, cacheKey)
 		if len(keys) == 0 {
-			delete(idx.TableToFullTableCountKeys, table)
+			delete(idx.fullTableCountKeys, table)
 		}
 	}
 }
 
-// ParseExactMatchFields parses QueryParams and returns candidate values for exact match (=, IN) conditions.
+// parseExactMatchFields parses QueryParams and returns candidate values for exact match (=, IN) conditions.
 // The returned values are used as cache invalidation candidates; CheckQueryMatch still verifies the final match.
-func ParseExactMatchFields(params types.QueryParams) map[string][]interface{} {
+func parseExactMatchFields(params types.QueryParams) map[string][]interface{} {
 	predicate, err := parseQueryPredicate(params)
 	if err == nil {
 		return predicate.ExactMatches()
 	}
-	return legacyParseExactMatchFields(params)
+	return legacyparseExactMatchFields(params)
 }
 
-func legacyParseExactMatchFields(params types.QueryParams) map[string][]interface{} {
+func legacyparseExactMatchFields(params types.QueryParams) map[string][]interface{} {
 	result := make(map[string][]interface{})
 	where := params.Where
 	args := params.Args
@@ -769,9 +739,9 @@ func trimSpace(s string) string {
 	return s[start:end]
 }
 
-// GetKeysByValue returns all cache keys registered for a given table, field, and value (as interface{}).
+// getKeysByValue returns all cache keys registered for a given table, field, and value (as interface{}).
 // If no keys are found, returns an empty slice.
-func (idx *CacheIndex) GetKeysByValue(table, field string, value interface{}) []string {
+func (idx *CacheIndex) getKeysByValue(table, field string, value interface{}) []string {
 	if table == "" || field == "" {
 		return nil
 	}
@@ -800,12 +770,12 @@ func (idx *CacheIndex) GetKeysByValue(table, field string, value interface{}) []
 	return keys
 }
 
-// GetFullTableListKeys returns all list cache keys for the table with empty where clause (i.e., full table cache)
-func (idx *CacheIndex) GetFullTableListKeys(tableName string) []string {
+// getFullTableListKeys returns all list cache keys for the table with empty where clause (i.e., full table cache)
+func (idx *CacheIndex) getFullTableListKeys(tableName string) []string {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	var keys []string
-	if m, ok := idx.TableToFullTableListKeys[tableName]; ok {
+	if m, ok := idx.fullTableListKeys[tableName]; ok {
 		for k := range m {
 			keys = append(keys, k)
 		}
@@ -813,12 +783,12 @@ func (idx *CacheIndex) GetFullTableListKeys(tableName string) []string {
 	return keys
 }
 
-// GetFullTableCountKeys returns all count cache keys for the table with empty where clause (i.e., full table count cache)
-func (idx *CacheIndex) GetFullTableCountKeys(tableName string) []string {
+// getFullTableCountKeys returns all count cache keys for the table with empty where clause (i.e., full table count cache)
+func (idx *CacheIndex) getFullTableCountKeys(tableName string) []string {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	var keys []string
-	if m, ok := idx.TableToFullTableCountKeys[tableName]; ok {
+	if m, ok := idx.fullTableCountKeys[tableName]; ok {
 		for k := range m {
 			keys = append(keys, k)
 		}

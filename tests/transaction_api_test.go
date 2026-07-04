@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/burugo/thing"
+	"github.com/burugo/thing/thingtest"
 )
 
 func TestTransaction_CommitsAcrossModelsAndInvalidatesCaches(t *testing.T) {
@@ -157,8 +158,8 @@ func TestTransaction_RollbackSkipsSoftDeleteAfterHook(t *testing.T) {
 	users, mockCache, db, cleanup := setupCacheTest[*User](t)
 	defer cleanup()
 	require.NoError(t, thing.Configure(db, mockCache, time.Minute))
-	thing.ResetListeners()
-	defer thing.ResetListeners()
+	thingtest.ResetListeners()
+	defer thingtest.ResetListeners()
 
 	user := &User{Name: "SoftDelete Tx", Email: "soft-delete-tx@example.com"}
 	require.NoError(t, users.Save(user))

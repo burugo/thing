@@ -41,6 +41,14 @@ type Config struct {
 	LogLevel LogLevel
 }
 
+func defaultCacheIfNil(cache CacheClient) CacheClient {
+	if cache == nil {
+		log.Debugf("nil cache configured, using default local cache")
+		return DefaultLocalCache
+	}
+	return cache
+}
+
 // Configure sets up the package-level database and cache clients, and the global cache TTL.
 // Usage:
 //
@@ -56,7 +64,7 @@ func Configure(args ...interface{}) error {
 	// Set cache version only on first configuration (survives multiple Configure calls)
 	if !isConfigured {
 		cacheVersion = time.Now().Unix()
-		log.Printf("thing.Configure: cacheVersion set to %d", cacheVersion)
+		log.Debugf("thing.Configure: cacheVersion set to %d", cacheVersion)
 	}
 
 	defaultTTL := 8 * time.Hour
@@ -72,7 +80,7 @@ func Configure(args ...interface{}) error {
 			return errors.New("Configure: first argument must be a DBAdapter")
 		}
 		cache = DefaultLocalCache
-		log.Println("thing.Configure: Using provided DBAdapter and default local cache.")
+		log.Infof("thing.Configure: using provided DBAdapter and default local cache")
 	case 2:
 		// Two arguments: DBAdapter, CacheClient
 		db, _ = args[0].(DBAdapter)
@@ -80,22 +88,17 @@ func Configure(args ...interface{}) error {
 		if db == nil {
 			return errors.New("Configure: first argument must be a DBAdapter")
 		}
-		if cache == nil {
-			cache = DefaultLocalCache
-			log.Println("thing.Configure: Cache is nil, using DefaultLocalCache")
-		}
+		cache = defaultCacheIfNil(cache)
 	case 3:
 		// Three arguments: DBAdapter, CacheClient, TTL
 		db, _ = args[0].(DBAdapter)
 		cache, _ = args[1].(CacheClient)
+		//nolint:gosec // switch len(args) == 3 bounds-checks this access.
 		ttl, _ = args[2].(time.Duration)
 		if db == nil {
 			return errors.New("Configure: first argument must be a DBAdapter")
 		}
-		if cache == nil {
-			cache = DefaultLocalCache
-			log.Println("thing.Configure: Cache is nil, using DefaultLocalCache")
-		}
+		cache = defaultCacheIfNil(cache)
 	default:
 		return errors.New("Configure: must provide at least a DBAdapter")
 	}
@@ -108,7 +111,7 @@ func Configure(args ...interface{}) error {
 	globalDB = db
 	globalCache = cache
 	isConfigured = true
-	log.Println("Thing package configured globally with DB and Cache adapters.")
+	log.Infof("thing package configured globally with DB and Cache adapters")
 	return nil
 }
 
@@ -117,9 +120,7 @@ func ConfigureWithConfig(cfg Config) error {
 	if cfg.DB == nil {
 		return errors.New("dbAdapter must be non-nil")
 	}
-	if cfg.Cache == nil {
-		return errors.New("cacheClient must be non-nil")
-	}
+	cfg.Cache = defaultCacheIfNil(cfg.Cache)
 	if cfg.Logger != nil {
 		SetLogger(cfg.Logger)
 	}

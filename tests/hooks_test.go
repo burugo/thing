@@ -10,13 +10,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"thing"
-	"thing/common"
 
 	// "thing/examples/models" // No longer needed
 	// "../examples/models" // No longer needed
 
 	// Import cache package
+	"github.com/burugo/thing"
+	"github.com/burugo/thing/common"
+	"github.com/burugo/thing/thingtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -25,13 +26,7 @@ import (
 
 // Helper to reset listeners between tests
 func resetListeners() {
-	// This is tricky as the registry is not exported.
-	// For a real test suite, we might need an internal export or a Reset function in the core package.
-	// As a workaround for now, we assume tests run sequentially enough or
-	// structure tests to avoid interference. A better solution is needed for robust testing.
-	// Ideally: thing.ResetListeners() // Not implemented
-	fmt.Println("[WARN] Listener registry cannot be automatically reset between tests.")
-	thing.ResetListeners()
+	thingtest.ResetListeners()
 }
 
 // --- Test Cases ---

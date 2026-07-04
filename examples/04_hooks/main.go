@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -19,13 +20,20 @@ import (
 func main() {
 	ctx := context.Background()
 	log.Println("--- Starting Hooks Example ---")
+	var fatalErr error
+	defer func() {
+		if fatalErr != nil {
+			log.Fatal(fatalErr)
+		}
+	}()
 
 	// --- Database Setup (SQLite) ---
 	dbFile := "hooks_example.db"
 	os.Remove(dbFile) // Clean start
 	dbAdapter, err := sqlite.NewSQLiteAdapter(dbFile)
 	if err != nil {
-		log.Fatalf("Failed to initialize database: %v", err)
+		fatalErr = fmt.Errorf("failed to initialize database: %w", err)
+		return
 	}
 	defer dbAdapter.Close()
 
@@ -33,7 +41,8 @@ func main() {
 	// _, err = dbAdapter.Exec(ctx, models.User{}.CreateTableSQL(), nil) // Old way
 	_, err = dbAdapter.Exec(ctx, User{}.CreateTableSQL(), nil) // Use User directly from package main
 	if err != nil {
-		log.Fatalf("Failed to create user table: %v", err)
+		fatalErr = fmt.Errorf("failed to create user table: %w", err)
+		return
 	}
 	log.Println("Database initialized and schema created.")
 
@@ -43,7 +52,8 @@ func main() {
 	opts := redis.Options{Addr: redisAddr}
 	cacheClient, err := redis.NewClient(nil, &opts)
 	if err != nil {
-		log.Fatalf("Failed to create redis cache client (opts): %v", err)
+		fatalErr = fmt.Errorf("failed to create redis cache client (opts): %w", err)
+		return
 	}
 	defer cacheClient.(io.Closer).Close()
 	log.Println("Cache client initialized (Redis, via opts).")
@@ -56,7 +66,8 @@ func main() {
 	})
 	cacheClient2, err := redis.NewClient(rdb, nil)
 	if err != nil {
-		log.Fatalf("Failed to create redis cache client (existing *redis.Client): %v", err)
+		fatalErr = fmt.Errorf("failed to create redis cache client (existing *redis.Client): %w", err)
+		return
 	}
 	defer cacheClient2.(io.Closer).Close()
 	log.Println("Cache client initialized (Redis, via existing *redis.Client).")
@@ -65,7 +76,8 @@ func main() {
 	// thingOrm, err := thing.New[models.User](dbAdapter, cacheClient, nil) // Old call
 	thingOrm, err := thing.New[*User](dbAdapter, cacheClient) // Corrected call
 	if err != nil {
-		log.Fatalf("Failed to initialize Thing ORM: %v", err)
+		fatalErr = fmt.Errorf("failed to initialize Thing ORM: %w", err)
+		return
 	}
 	log.Println("Thing ORM initialized for User model.")
 

@@ -198,6 +198,48 @@ func TestAutoMigrate_DropColumnFeature(t *testing.T) {
 	thing.AllowDropColumn = false
 }
 
+func TestAutoMigrateWithOptionsAllowDropColumnOverridesGlobal(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "automigrate_options_test_")
+	require.NoError(t, err)
+	defer os.RemoveAll(tempDir)
+
+	dbPath := filepath.Join(tempDir, "test_automigrate_options.db")
+	dbAdapter, err := sqlite.NewSQLiteAdapter("file:" + dbPath + "?cache=shared")
+	require.NoError(t, err)
+	defer dbAdapter.Close()
+
+	require.NoError(t, thing.Configure(dbAdapter, nil, 0))
+
+	ctx := context.Background()
+	tableName := (&AutoMigrateTestModel{}).TableName()
+	columnExists := func(columnName string) bool {
+		var tableInfoResults []struct {
+			Name string `db:"name"`
+		}
+		query := fmt.Sprintf("PRAGMA table_info(%s);", tableName)
+		require.NoError(t, dbAdapter.Select(ctx, &tableInfoResults, query))
+		for _, col := range tableInfoResults {
+			if col.Name == columnName {
+				return true
+			}
+		}
+		return false
+	}
+
+	require.NoError(t, thing.AutoMigrateWithOptions(ctx, thing.AutoMigrateOptions{}, &AutoMigrateTestModel{}))
+	require.True(t, columnExists("email"))
+
+	originalAllowDropColumn := thing.AllowDropColumn
+	thing.AllowDropColumn = true
+	defer func() { thing.AllowDropColumn = originalAllowDropColumn }()
+
+	require.NoError(t, thing.AutoMigrateWithOptions(ctx, thing.AutoMigrateOptions{AllowDropColumn: false}, &AutoMigrateTestModelNoEmail{}))
+	require.True(t, columnExists("email"), "options should override the global AllowDropColumn flag")
+
+	require.NoError(t, thing.AutoMigrateWithOptions(ctx, thing.AutoMigrateOptions{AllowDropColumn: true}, &AutoMigrateTestModelNoEmail{}))
+	require.False(t, columnExists("email"))
+}
+
 // checkColumnDefaultValue checks the default value of a column in a SQLite table.
 // Note: This function is tailored for SQLite's PRAGMA table_info behavior.
 // expectedDefaultValue should be the string representation as SQLite stores it (e.g., strings with single quotes, numbers as strings).

@@ -32,29 +32,27 @@ func (d MySQLDialector) Placeholder(_ int) string {
 	return "?"
 }
 
-// MySQLAdapter implements the DBAdapter interface for MySQL.
-type MySQLAdapter struct {
+// adapter implements the DBAdapter interface for MySQL.
+type adapter struct {
 	db      *sql.DB
-	builder thing.SQLBuilder // Added SQLBuilder field
+	builder thing.SQLBuilder
 }
 
-// MySQLTx implements the Tx interface for MySQL.
-type MySQLTx struct {
+// tx implements the Tx interface for MySQL.
+type tx struct {
 	tx *sql.Tx
 }
 
 // Compile-time checks to ensure interfaces are implemented.
 var (
-	_ thing.DBAdapter = (*MySQLAdapter)(nil)
-	_ thing.Tx        = (*MySQLTx)(nil)
+	_ thing.DBAdapter = (*adapter)(nil)
+	_ thing.Tx        = (*tx)(nil)
 )
 
 // --- Constructor ---
 
 // NewMySQLAdapter creates a new MySQL adapter instance.
 func NewMySQLAdapter(dsn string) (thing.DBAdapter, error) {
-	// return nil, fmt.Errorf("NewMySQLAdapter not yet implemented") // Remove placeholder
-
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open mysql connection: %w", err)
@@ -74,8 +72,8 @@ func NewMySQLAdapter(dsn string) (thing.DBAdapter, error) {
 	// Create a SQLBuilder with MySQL dialect
 	builder := thing.NewSQLBuilder(MySQLDialector{})
 
-	log.Println("MySQL adapter initialized successfully.")
-	return &MySQLAdapter{
+	log.Infof("MySQL adapter initialized successfully")
+	return &adapter{
 		db:      db,
 		builder: builder,
 	}, nil
@@ -83,16 +81,15 @@ func NewMySQLAdapter(dsn string) (thing.DBAdapter, error) {
 
 // --- DBAdapter Methods ---
 
-func (a *MySQLAdapter) Close() error {
-	log.Println("MySQL adapter: Closing connection")
-	// return fmt.Errorf("MySQLAdapter.Close not implemented") // Remove placeholder
+func (a *adapter) Close() error {
+	log.Infof("MySQL adapter closing connection")
 	if a.db != nil {
 		err := a.db.Close()
 		if err != nil {
-			log.Printf("Error closing MySQL adapter: %v", err)
+			log.Errorf("error closing MySQL adapter: %v", err)
 			return fmt.Errorf("error closing mysql connection: %w", err)
 		}
-		log.Println("MySQL adapter closed.")
+		log.Infof("MySQL adapter closed")
 		return nil
 	}
 	return errors.New("mysql adapter is nil or already closed")
@@ -100,14 +97,9 @@ func (a *MySQLAdapter) Close() error {
 
 // Get retrieves a single row and scans it into the destination struct.
 // Uses QueryContext and prepares scan destinations based on returned columns.
-// MySQL uses '\' placeholders, which is the default for database/sql.
-func (a *MySQLAdapter) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	// TODO: Implement using db.QueryRowContext and Scan
-	// TODO: Handle sql.ErrNoRows
-	// IMPORTANT: Use '?' placeholders
-	// return fmt.Errorf("MySQLAdapter.Get not implemented") // Remove placeholder
-
-	log.Printf("DB Get (MySQL): %s [%v]", query, args)
+// MySQL uses '?' placeholders.
+func (a *adapter) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+	log.Debugf("DB Get (MySQL): %s arg_count=%d", query, len(args))
 	start := time.Now()
 
 	rows, err := a.db.QueryContext(ctx, query, args...)
@@ -127,7 +119,7 @@ func (a *MySQLAdapter) Get(ctx context.Context, dest interface{}, query string, 
 
 	// Prepare scan destinations based on destination struct type
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
+	if destVal.Kind() != reflect.Pointer || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("get: destination must be a non-nil pointer to a struct, got %T", dest)
 	}
 	structVal := destVal.Elem() // The actual struct value
@@ -165,23 +157,23 @@ func (a *MySQLAdapter) Get(ctx context.Context, dest interface{}, query string, 
 	// Check if any row was found
 	if rowCount == 0 {
 		duration := time.Since(start)
-		log.Printf("DB Get (No Rows - MySQL): %s [%v] (%s)", query, args, duration)
+		log.Debugf("DB Get no rows (MySQL): %s arg_count=%d (%s)", query, len(args), duration)
 		return common.ErrNotFound // Use common.ErrNotFound
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Get (Success - MySQL): %s [%v] (%s)", query, args, duration)
+	log.Debugf("DB Get success (MySQL): %s arg_count=%d (%s)", query, len(args), duration)
 	return nil
 }
 
 // Select executes a query and scans the results into a slice.
 // MySQL uses '?' placeholders.
-func (a *MySQLAdapter) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	log.Printf("DB Select (MySQL): %s [%v]", query, args)
+func (a *adapter) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+	log.Debugf("DB Select (MySQL): %s arg_count=%d", query, len(args))
 	start := time.Now()
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.Elem().Kind() != reflect.Slice {
+	if destVal.Kind() != reflect.Pointer || destVal.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("select: destination must be a pointer to a slice, got %T", dest)
 	}
 	sliceVal := destVal.Elem()
@@ -202,7 +194,7 @@ func (a *MySQLAdapter) Select(ctx context.Context, dest interface{}, query strin
 	}
 
 	isBasicTypeSlice := dbscan.IsBasicType(elemType)
-	isPtrElem := elemType.Kind() == reflect.Ptr
+	isPtrElem := elemType.Kind() == reflect.Pointer
 	baseElemType := elemType
 	if isPtrElem {
 		baseElemType = elemType.Elem()
@@ -230,12 +222,12 @@ func (a *MySQLAdapter) Select(ctx context.Context, dest interface{}, query strin
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Select OK (MySQL): %s [%v] (%d rows, %s)", query, args, rowCount, duration)
+	log.Debugf("DB Select OK (MySQL): %s arg_count=%d (%d rows, %s)", query, len(args), rowCount, duration)
 	return nil
 }
 
 // scanAndAppendRowForSelect 扫描单行并追加到 slice
-func (a *MySQLAdapter) scanAndAppendRowForSelect(rows *sql.Rows, sliceVal *reflect.Value, isBasicTypeSlice bool, elemType, baseElemType reflect.Type, isPtrElem bool, cols []string) error {
+func (a *adapter) scanAndAppendRowForSelect(rows *sql.Rows, sliceVal *reflect.Value, isBasicTypeSlice bool, elemType, baseElemType reflect.Type, isPtrElem bool, cols []string) error {
 	var elemToScan reflect.Value
 	var scanDest []interface{}
 	var setupErr error
@@ -273,11 +265,7 @@ func (a *MySQLAdapter) scanAndAppendRowForSelect(rows *sql.Rows, sliceVal *refle
 
 // Exec executes a query that doesn't return rows (INSERT, UPDATE, DELETE).
 // MySQL uses '?' placeholders.
-func (a *MySQLAdapter) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
-	// TODO: Implement using db.ExecContext
-	// IMPORTANT: Use '?' placeholders
-	// return nil, fmt.Errorf("MySQLAdapter.Exec not implemented") // Remove placeholder
-
+func (a *adapter) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	start := time.Now()
 	result, err := a.db.ExecContext(ctx, query, args...)
 	duration := time.Since(start)
@@ -287,12 +275,12 @@ func (a *MySQLAdapter) Exec(ctx context.Context, query string, args ...interface
 	}
 	rowsAffected, _ := result.RowsAffected()
 	lastInsertID, _ := result.LastInsertId()
-	log.Printf("DB Exec (MySQL): %s [%v] (Affected: %d, LastInsertID: %d) (%s)", query, args, rowsAffected, lastInsertID, duration)
+	log.Debugf("DB Exec (MySQL): %s arg_count=%d (Affected: %d, LastInsertID: %d) (%s)", query, len(args), rowsAffected, lastInsertID, duration)
 	return result, nil
 }
 
 // GetCount executes a SELECT COUNT(*) query based on the provided parameters.
-func (a *MySQLAdapter) GetCount(ctx context.Context, tableName string, where string, args []interface{}) (int64, error) {
+func (a *adapter) GetCount(ctx context.Context, tableName string, where string, args []interface{}) (int64, error) {
 	if tableName == "" {
 		return 0, errors.New("getCount: table name is missing")
 	}
@@ -300,7 +288,7 @@ func (a *MySQLAdapter) GetCount(ctx context.Context, tableName string, where str
 		where, args = sqlbuilder.ExpandInClauses(MySQLDialector{}, where, args)
 	}
 	query := a.builder.BuildCountSQL(tableName, where)
-	log.Printf("DB GetCount (MySQL): %s [%v]", query, args)
+	log.Debugf("DB GetCount (MySQL): %s arg_count=%d", query, len(args))
 	row := a.db.QueryRowContext(ctx, query, args...)
 	var count int64
 	err := row.Scan(&count)
@@ -314,59 +302,45 @@ func (a *MySQLAdapter) GetCount(ctx context.Context, tableName string, where str
 }
 
 // BeginTx starts a transaction.
-func (a *MySQLAdapter) BeginTx(ctx context.Context, opts *sql.TxOptions) (thing.Tx, error) {
-	// TODO: Implement using db.BeginTx
-	// TODO: Wrap the sql.Tx in MySQLTx
-	// return nil, fmt.Errorf("MySQLAdapter.BeginTx not implemented") // Remove placeholder
-
-	log.Println("DB Transaction Started (MySQL)")
-	tx, err := a.db.BeginTx(ctx, opts)
+func (a *adapter) BeginTx(ctx context.Context, opts *sql.TxOptions) (thing.Tx, error) {
+	log.Debugf("DB Transaction Started (MySQL)")
+	sqlTx, err := a.db.BeginTx(ctx, opts)
 	if err != nil {
 		log.Errorf("DB BeginTx Error (MySQL): %v", err)
 		return nil, fmt.Errorf("mysql BeginTx error: %w", err)
 	}
-	return &MySQLTx{tx: tx}, nil
+	return &tx{tx: sqlTx}, nil
 }
 
 // --- DBTransaction Methods (now Tx Methods) ---
 
 // Commit commits the transaction.
-func (tx *MySQLTx) Commit() error {
-	// TODO: Implement using tx.tx.Commit()
-	// return fmt.Errorf("MySQLTx.Commit not implemented") // Remove placeholder
-
-	log.Println("DB Transaction Committing (MySQL)")
+func (tx *tx) Commit() error {
+	log.Debugf("DB Transaction Committing (MySQL)")
 	err := tx.tx.Commit()
 	if err != nil {
 		log.Errorf("DB Tx Commit Error (MySQL): %v", err)
 		return fmt.Errorf("mysql Tx Commit error: %w", err)
 	}
-	log.Println("DB Transaction Committed (MySQL)")
+	log.Debugf("DB Transaction Committed (MySQL)")
 	return nil
 }
 
 // Rollback rolls back the transaction.
-func (tx *MySQLTx) Rollback() error {
-	// TODO: Implement using tx.tx.Rollback()
-	// return fmt.Errorf("MySQLTx.Rollback not implemented") // Remove placeholder
-
-	log.Println("DB Transaction Rolling Back (MySQL)")
+func (tx *tx) Rollback() error {
+	log.Debugf("DB Transaction Rolling Back (MySQL)")
 	err := tx.tx.Rollback()
 	if err != nil && !errors.Is(err, sql.ErrTxDone) {
 		log.Errorf("DB Tx Rollback Error (MySQL): %v", err)
 		return fmt.Errorf("mysql Tx Rollback error: %w", err)
 	}
-	log.Println("DB Transaction Rolled Back (MySQL)")
+	log.Debugf("DB Transaction Rolled Back (MySQL)")
 	return nil
 }
 
 // Get executes a query within the transaction.
-func (tx *MySQLTx) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	// TODO: Implement using tx.tx.QueryRowContext and Scan
-	// IMPORTANT: Use '?' placeholders
-	// return fmt.Errorf("MySQLTx.Get not implemented") // Remove placeholder
-
-	log.Printf("DB Tx Get (MySQL): %s [%v]", query, args)
+func (tx *tx) Get(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+	log.Debugf("DB Tx Get (MySQL): %s arg_count=%d", query, len(args))
 	start := time.Now()
 
 	rows, err := tx.tx.QueryContext(ctx, query, args...)
@@ -386,7 +360,7 @@ func (tx *MySQLTx) Get(ctx context.Context, dest interface{}, query string, args
 
 	// Prepare scan destinations
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
+	if destVal.Kind() != reflect.Pointer || destVal.IsNil() || destVal.Elem().Kind() != reflect.Struct {
 		return fmt.Errorf("tx get: destination must be a non-nil pointer to a struct, got %T", dest)
 	}
 	structVal := destVal.Elem()
@@ -421,26 +395,22 @@ func (tx *MySQLTx) Get(ctx context.Context, dest interface{}, query string, args
 
 	if rowCount == 0 {
 		duration := time.Since(start)
-		log.Printf("DB Tx Get (No Rows - MySQL): %s [%v] (%s)", query, args, duration)
+		log.Debugf("DB Tx Get no rows (MySQL): %s arg_count=%d (%s)", query, len(args), duration)
 		return common.ErrNotFound
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Tx Get (Success - MySQL): %s [%v] (%s)", query, args, duration)
+	log.Debugf("DB Tx Get success (MySQL): %s arg_count=%d (%s)", query, len(args), duration)
 	return nil
 }
 
 // Select executes a query within the transaction.
-func (tx *MySQLTx) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
-	// TODO: Implement using tx.tx.QueryContext and rows.Scan
-	// IMPORTANT: Use '?' placeholders
-	// return fmt.Errorf("MySQLTx.Select not implemented") // Remove placeholder
-
-	log.Printf("DB Tx Select (MySQL): %s [%v]", query, args)
+func (tx *tx) Select(ctx context.Context, dest interface{}, query string, args ...interface{}) error {
+	log.Debugf("DB Tx Select (MySQL): %s arg_count=%d", query, len(args))
 	start := time.Now()
 
 	destVal := reflect.ValueOf(dest)
-	if destVal.Kind() != reflect.Ptr || destVal.Elem().Kind() != reflect.Slice {
+	if destVal.Kind() != reflect.Pointer || destVal.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("tx select: destination must be a pointer to a slice, got %T", dest)
 	}
 	sliceVal := destVal.Elem()
@@ -461,7 +431,7 @@ func (tx *MySQLTx) Select(ctx context.Context, dest interface{}, query string, a
 	}
 
 	isBasicTypeSlice := dbscan.IsBasicType(elemType)
-	isPtrElem := elemType.Kind() == reflect.Ptr
+	isPtrElem := elemType.Kind() == reflect.Pointer
 	baseElemType := elemType
 	if isPtrElem {
 		baseElemType = elemType.Elem()
@@ -519,16 +489,12 @@ func (tx *MySQLTx) Select(ctx context.Context, dest interface{}, query string, a
 	}
 
 	duration := time.Since(start)
-	log.Printf("DB Tx Select OK (MySQL): %s [%v] (%d rows, %s)", query, args, rowCount, duration)
+	log.Debugf("DB Tx Select OK (MySQL): %s arg_count=%d (%d rows, %s)", query, len(args), rowCount, duration)
 	return nil
 }
 
 // Exec executes a query within the transaction.
-func (tx *MySQLTx) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
-	// TODO: Implement using tx.tx.ExecContext
-	// IMPORTANT: Use '?' placeholders
-	// return nil, fmt.Errorf("MySQLTx.Exec not implemented") // Remove placeholder
-
+func (tx *tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
 	start := time.Now()
 	result, err := tx.tx.ExecContext(ctx, query, args...)
 	duration := time.Since(start)
@@ -538,20 +504,20 @@ func (tx *MySQLTx) Exec(ctx context.Context, query string, args ...interface{}) 
 	}
 	rowsAffected, _ := result.RowsAffected()
 	lastInsertID, _ := result.LastInsertId()
-	log.Printf("DB Tx Exec (MySQL): %s [%v] (Affected: %d, LastInsertID: %d) (%s)", query, args, rowsAffected, lastInsertID, duration)
+	log.Debugf("DB Tx Exec (MySQL): %s arg_count=%d (Affected: %d, LastInsertID: %d) (%s)", query, len(args), rowsAffected, lastInsertID, duration)
 	return result, nil
 }
 
 // DB returns the underlying *sql.DB for advanced use cases.
-func (a *MySQLAdapter) DB() *sql.DB {
+func (a *adapter) DB() *sql.DB {
 	return a.db
 }
 
-func (a *MySQLAdapter) Builder() thing.SQLBuilder {
+func (a *adapter) Builder() thing.SQLBuilder {
 	return a.builder
 }
 
-func (a *MySQLAdapter) DialectName() string {
+func (a *adapter) DialectName() string {
 	return "mysql"
 }
 
@@ -559,6 +525,6 @@ func (a *MySQLAdapter) DialectName() string {
 func init() {
 	thing.RegisterIntrospectorFactory("mysql", func(adapter thing.DBAdapter) driversSchema.Introspector {
 		db := adapter.DB()
-		return &MySQLIntrospector{DB: db}
+		return &introspector{DB: db}
 	})
 }

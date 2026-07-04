@@ -10,8 +10,6 @@ import (
 
 	log "github.com/burugo/thing/internal/logging"
 	"github.com/burugo/thing/internal/types"
-	// Import regexp for potential future use or complex LIKE
-	// "thing" // REMOVED import of root package
 )
 
 // isArgNil checks if an interface value represents nil.
@@ -65,7 +63,7 @@ func CheckQueryMatchWithPredicate(model interface{}, tableName string, columnToF
 		var err error
 		predicate, err = parseQueryPredicate(params)
 		if err != nil {
-			log.Printf("DEBUG: CheckQueryMatch could not parse WHERE clause '%s': %v", params.Where, err)
+			log.Debugf("query match could not parse WHERE clause '%s': %v", params.Where, err)
 			return false, err
 		}
 	}
@@ -148,7 +146,7 @@ func matchPredicateCondition(modelVal reflect.Value, tableName string, columnToF
 	}
 
 	if matchErr != nil {
-		log.Printf("DEBUG: Error during CheckQueryMatch condition evaluation: %v", matchErr)
+		log.Errorf("query match condition evaluation failed: %v", matchErr)
 		return false, matchErr
 	}
 	return conditionMet, nil
@@ -370,7 +368,7 @@ func checkInOperator(modelField reflect.Value, argSlice reflect.Value) (bool, er
 				defer func() {
 					if r := recover(); r != nil {
 						errMsg := fmt.Sprintf("Type conversion failed in IN operator: %v", r)
-						log.Printf("DEBUG: %s", errMsg)
+						log.Debugf("%s", errMsg)
 						err = errors.New(errMsg)
 						success = false
 					}
@@ -487,5 +485,4 @@ func matchLike(s, pattern string) (bool, error) {
 	}
 }
 
-// TODO: Implement a more robust WHERE clause parser if complex conditions are required.
 // TODO: Enhance matchLike to support '_' wildcard and escape characters.

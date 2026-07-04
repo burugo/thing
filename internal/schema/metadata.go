@@ -76,21 +76,20 @@ type ModelInfo struct {
 }
 
 // modelCache stores ModelInfo structs, keyed by reflect.Type.
-// Renamed: modelCache -> ModelCache
-var ModelCache sync.Map // map[reflect.Type]*ModelInfo
+var modelCache sync.Map // map[reflect.Type]*ModelInfo
 
 // getCachedModelInfo retrieves or computes/caches metadata for a given Model type.
 // Renamed: getCachedModelInfo -> GetCachedModelInfo (Exported)
 // Returns *ModelInfo now
 func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
-	if modelType.Kind() == reflect.Ptr {
+	if modelType.Kind() == reflect.Pointer {
 		modelType = modelType.Elem()
 	}
 	if modelType.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("expected a struct type, got %s", modelType.Kind())
 	}
 
-	if cached, ok := ModelCache.Load(modelType); ok {
+	if cached, ok := modelCache.Load(modelType); ok {
 		return cached.(*ModelInfo), nil
 	}
 
@@ -111,13 +110,13 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 	processFields = func(structType reflect.Type, parentIndex []int, isEmbedded bool, compositeIndexes map[string]*IndexInfo, rootInfo *ModelInfo) {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Printf("[PANIC] processFields: structType=%s, parentIndex=%v, isEmbedded=%v, panic=%v", structType.Name(), parentIndex, isEmbedded, r)
+				log.Errorf("processFields panic: structType=%s, parentIndex=%v, isEmbedded=%v, panic=%v", structType.Name(), parentIndex, isEmbedded, r)
 				panic(r)
 			}
 		}()
 		for i := 0; i < structType.NumField(); i++ {
 			if i >= structType.NumField() {
-				log.Printf("[PANIC PREVENT] processFields: i=%d out of bounds for structType=%s (NumField=%d)", i, structType.Name(), structType.NumField())
+				log.Warnf("processFields prevented out-of-bounds access: i=%d out of bounds for structType=%s (NumField=%d)", i, structType.Name(), structType.NumField())
 				continue
 			}
 			field := structType.Field(i)
@@ -151,7 +150,6 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 			case field.Anonymous && field.Type.Kind() == reflect.Struct && field.Type.Name() == "BaseModel":
 				// Robust check: ensure structType.Field(i) exists, is struct, and is BaseModel
 				if i >= structType.NumField() || structType.Field(i).Type.Kind() != reflect.Struct || structType.Field(i).Name != "BaseModel" || structType.Field(i).Type.Name() != "BaseModel" {
-					// log.Printf("[WARN] processFields: Skipping BaseModel aggregation at i=%d, structType=%s, parentIndex=%v (not BaseModel or out of bounds)", i, structType.Name(), parentIndex)
 					continue
 				}
 				baseModelType := field.Type
@@ -314,10 +312,10 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 
 	if pkDbName == "" {
 		pkDbName = "id" // Default to "id" if no pk tag found
-		log.Printf("Warning: No primary key tag found for type %s, defaulting to 'id'. Add `db:\",pk\"` tag to your primary key field.", modelType.Name())
+		log.Warnf("No primary key tag found for type %s, defaulting to 'id'. Add `db:\",pk\"` tag to your primary key field.", modelType.Name())
 		// Ensure 'id' is actually in the map, add it if necessary (should be covered by BaseModel usually)
 		if _, ok := info.ColumnToFieldMap["id"]; !ok {
-			log.Printf("ERROR: Default PK 'id' not found in mappings for type %s. Check struct definition.", modelType.Name())
+			log.Errorf("Default PK 'id' not found in mappings for type %s. Check struct definition.", modelType.Name())
 			// Potentially return error here, but let's try to proceed for now
 		}
 	}
@@ -328,9 +326,9 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 	info.HasCustomKeepItemFields = HasCustomKeepItemFields(modelType)
 
 	// Store in cache
-	ModelCache.Store(modelType, &info)
+	modelCache.Store(modelType, &info)
 
-	log.Printf("INFO: Computed and cached model info for type: %s (Table: %s, PK: %s)", modelType.Name(), info.TableName, info.PkName)
+	log.Infof("Computed and cached model info for type: %s (Table: %s, PK: %s)", modelType.Name(), info.TableName, info.PkName)
 	return &info, nil
 }
 
@@ -338,7 +336,7 @@ func GetCachedModelInfo(modelType reflect.Type) (*ModelInfo, error) {
 // It prioritizes the TableName() method if implemented, otherwise uses snake_case of the struct name.
 func getTableNameFromType(modelType reflect.Type) string {
 	// Ensure we're working with a non-pointer type
-	if modelType.Kind() == reflect.Ptr {
+	if modelType.Kind() == reflect.Pointer {
 		modelType = modelType.Elem()
 	}
 
@@ -357,63 +355,29 @@ func getTableNameFromType(modelType reflect.Type) string {
 
 func appendProgrammaticIndexes(modelType reflect.Type, info *ModelInfo) error {
 	modelValue := reflect.New(modelType)
-	indexesMethod := modelValue.MethodByName("Indexes")
-	if !indexesMethod.IsValid() {
-		return nil
-	}
-	methodType := indexesMethod.Type()
-	if methodType.NumIn() != 0 || methodType.NumOut() != 1 || methodType.Out(0).Kind() != reflect.Slice {
-		return fmt.Errorf("%s.Indexes must have signature Indexes() []thing.Index", modelType.Name())
+	provider, ok := modelValue.Interface().(interface {
+		Indexes() []driversSchema.IndexInfo
+	})
+	if !ok {
+		valueProvider, valueOK := modelValue.Elem().Interface().(interface {
+			Indexes() []driversSchema.IndexInfo
+		})
+		if !valueOK {
+			return nil
+		}
+		provider = valueProvider
 	}
 
-	indexesValue := indexesMethod.Call(nil)[0]
-	for i := 0; i < indexesValue.Len(); i++ {
-		idx, err := indexInfoFromValue(indexesValue.Index(i))
-		if err != nil {
+	for i, idx := range provider.Indexes() {
+		converted := IndexInfo(idx)
+		if err := validateProgrammaticIndex(info, converted); err != nil {
 			return fmt.Errorf("%s.Indexes[%d]: %w", modelType.Name(), i, err)
 		}
-		if err := validateProgrammaticIndex(info, idx); err != nil {
-			return fmt.Errorf("%s.Indexes[%d]: %w", modelType.Name(), i, err)
-		}
-		if err := appendIndex(info, idx); err != nil {
+		if err := appendIndex(info, converted); err != nil {
 			return fmt.Errorf("%s.Indexes[%d]: %w", modelType.Name(), i, err)
 		}
 	}
 	return nil
-}
-
-func indexInfoFromValue(indexValue reflect.Value) (IndexInfo, error) {
-	if indexValue.Kind() == reflect.Ptr {
-		if indexValue.IsNil() {
-			return IndexInfo{}, fmt.Errorf("index must not be nil")
-		}
-		indexValue = indexValue.Elem()
-	}
-	if indexValue.Kind() != reflect.Struct {
-		return IndexInfo{}, fmt.Errorf("index must be a struct")
-	}
-
-	nameField := indexValue.FieldByName("Name")
-	columnsField := indexValue.FieldByName("Columns")
-	uniqueField := indexValue.FieldByName("Unique")
-	whereField := indexValue.FieldByName("Where")
-	if !nameField.IsValid() || nameField.Kind() != reflect.String ||
-		!columnsField.IsValid() || columnsField.Kind() != reflect.Slice || columnsField.Type().Elem().Kind() != reflect.String ||
-		!uniqueField.IsValid() || uniqueField.Kind() != reflect.Bool ||
-		!whereField.IsValid() || whereField.Kind() != reflect.String {
-		return IndexInfo{}, fmt.Errorf("index must have Name string, Columns []string, Unique bool, and Where string fields")
-	}
-
-	columns := make([]string, columnsField.Len())
-	for i := 0; i < columnsField.Len(); i++ {
-		columns[i] = columnsField.Index(i).String()
-	}
-	return IndexInfo{
-		Name:    nameField.String(),
-		Columns: columns,
-		Unique:  uniqueField.Bool(),
-		Where:   whereField.String(),
-	}, nil
 }
 
 func validateProgrammaticIndex(info *ModelInfo, idx IndexInfo) error {
@@ -512,12 +476,12 @@ func parseIndexTagFromDb(part string, columnName string, compositeIndexes map[st
 	case strings.HasPrefix(part, "index:"):
 		indexName := strings.TrimPrefix(part, "index:")
 		if indexName == "" {
-			log.Printf("Warning: Empty index name found for column %s. Skipping.", columnName)
+			log.Warnf("Empty index name found for column %s. Skipping.", columnName)
 			return
 		}
 		if existing, ok := compositeIndexes[indexName]; ok {
 			if existing.Unique {
-				log.Printf("Error: Index '%s' defined as both unique and non-unique. Skipping column %s.", indexName, columnName)
+				log.Errorf("Index '%s' defined as both unique and non-unique. Skipping column %s.", indexName, columnName)
 				return
 			}
 			existing.Columns = append(existing.Columns, columnName)
@@ -531,12 +495,12 @@ func parseIndexTagFromDb(part string, columnName string, compositeIndexes map[st
 	case strings.HasPrefix(part, "unique:"):
 		indexName := strings.TrimPrefix(part, "unique:")
 		if indexName == "" {
-			log.Printf("Warning: Empty unique index name found for column %s. Skipping.", columnName)
+			log.Warnf("Empty unique index name found for column %s. Skipping.", columnName)
 			return
 		}
 		if existing, ok := compositeIndexes[indexName]; ok {
 			if !existing.Unique {
-				log.Printf("Error: Index '%s' defined as both unique and non-unique. Skipping column %s.", indexName, columnName)
+				log.Errorf("Index '%s' defined as both unique and non-unique. Skipping column %s.", indexName, columnName)
 				return
 			}
 			existing.Columns = append(existing.Columns, columnName)

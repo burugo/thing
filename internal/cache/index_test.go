@@ -1,20 +1,18 @@
-package thing_test
+package cache
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 
-	// Import the package we are testing
-	"github.com/burugo/thing/internal/cache"
 	"github.com/burugo/thing/internal/types"
 )
 
 func TestCacheIndex_RegisterAndGet(t *testing.T) {
 	// Reset before test
-	cache.ResetGlobalCacheIndex()
+	ResetGlobalCacheIndex()
 
-	index := cache.GlobalCacheIndex // Use exported global
+	index := GlobalCacheIndex // Use exported global
 
 	params1 := types.QueryParams{Where: "id = ?", Args: []interface{}{1}}        // Use internal type
 	params2 := types.QueryParams{Where: "name = ?", Args: []interface{}{"test"}} // Use internal type
@@ -35,38 +33,38 @@ func TestCacheIndex_RegisterAndGet(t *testing.T) {
 	index.RegisterQuery(table1, key3_1, params3)
 
 	// --- Test GetQueryParamsForKey ---
-	retrievedParams1, found1 := index.GetQueryParamsForKey(key1_1)
+	retrievedParams1, found1 := index.getQueryParamsForKey(key1_1)
 	assert.True(t, found1, "Expected to find params for key1_1")
 	assert.Equal(t, params1, retrievedParams1, "Params mismatch for key1_1")
 
-	retrievedParams1Count, found1Count := index.GetQueryParamsForKey(key1_2)
+	retrievedParams1Count, found1Count := index.getQueryParamsForKey(key1_2)
 	assert.True(t, found1Count, "Expected to find params for key1_2 (count)")
 	assert.Equal(t, params1, retrievedParams1Count, "Params mismatch for key1_2 (count)")
 
-	retrievedParams2, found2 := index.GetQueryParamsForKey(key2_1)
+	retrievedParams2, found2 := index.getQueryParamsForKey(key2_1)
 	assert.True(t, found2, "Expected to find params for key2_1")
 	assert.Equal(t, params2, retrievedParams2, "Params mismatch for key2_1")
 
-	retrievedParams3, found3 := index.GetQueryParamsForKey(key3_1)
+	retrievedParams3, found3 := index.getQueryParamsForKey(key3_1)
 	assert.True(t, found3, "Expected to find params for key3_1")
 	assert.Equal(t, params3, retrievedParams3, "Params mismatch for key3_1")
 
-	_, foundNonExistent := index.GetQueryParamsForKey("non_existent_key")
+	_, foundNonExistent := index.getQueryParamsForKey("non_existent_key")
 	assert.False(t, foundNonExistent, "Expected not to find params for non-existent key")
 }
 
 func TestCacheIndex_GetQueryParamsForKey_NotFound(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	index := cache.GlobalCacheIndex // Use exported global
+	ResetGlobalCacheIndex()
+	index := GlobalCacheIndex // Use exported global
 
-	params, found := index.GetQueryParamsForKey("nonexistent_key")
+	params, found := index.getQueryParamsForKey("nonexistent_key")
 	assert.False(t, found)
 	assert.Equal(t, types.QueryParams{}, params) // Use internal type
 }
 
 func TestCacheIndex_QueryDependencyIndex(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	idx := cache.GlobalCacheIndex
+	ResetGlobalCacheIndex()
+	idx := GlobalCacheIndex
 
 	listKey := "list:threads:ordered"
 	countKey := "count:threads:ordered"
@@ -79,13 +77,13 @@ func TestCacheIndex_QueryDependencyIndex(t *testing.T) {
 	idx.RegisterQuery("threads", listKey, params)
 	idx.RegisterQuery("threads", countKey, params)
 
-	updatedAtKeys := idx.GetKeysByChangedFields("threads", map[string]bool{"updated_at": true})
+	updatedAtKeys := idx.getKeysByChangedFields(map[string]bool{"updated_at": true})
 	assert.ElementsMatch(t, []string{listKey}, updatedAtKeys)
 
-	userIDKeys := idx.GetKeysByChangedFields("threads", map[string]bool{"user_id": true})
+	userIDKeys := idx.getKeysByChangedFields(map[string]bool{"user_id": true})
 	assert.ElementsMatch(t, []string{listKey, countKey}, userIDKeys)
 
-	deps, found := idx.GetQueryDependenciesForKey(listKey)
+	deps, found := idx.getQueryDependenciesForKey(listKey)
 	assert.True(t, found)
 	assert.True(t, deps.WhereFields["user_id"])
 	assert.True(t, deps.WhereFields["archived"])
@@ -95,8 +93,8 @@ func TestCacheIndex_QueryDependencyIndex(t *testing.T) {
 }
 
 func TestCacheIndex_QueryDependencyIndexWithGroupedOR(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	idx := cache.GlobalCacheIndex
+	ResetGlobalCacheIndex()
+	idx := GlobalCacheIndex
 
 	key := "list:threads:visibility"
 	params := types.QueryParams{
@@ -106,23 +104,23 @@ func TestCacheIndex_QueryDependencyIndexWithGroupedOR(t *testing.T) {
 
 	idx.RegisterQuery("threads", key, params)
 
-	deps, found := idx.GetQueryDependenciesForKey(key)
+	deps, found := idx.getQueryDependenciesForKey(key)
 	assert.True(t, found)
 	assert.True(t, deps.WhereFields["user_id"])
 	assert.True(t, deps.WhereFields["author_id"])
 	assert.True(t, deps.WhereFields["archived"])
 
-	userKeys := idx.GetKeysByChangedFields("threads", map[string]bool{"user_id": true})
+	userKeys := idx.getKeysByChangedFields(map[string]bool{"user_id": true})
 	assert.ElementsMatch(t, []string{key}, userKeys)
-	authorKeys := idx.GetKeysByChangedFields("threads", map[string]bool{"author_id": true})
+	authorKeys := idx.getKeysByChangedFields(map[string]bool{"author_id": true})
 	assert.ElementsMatch(t, []string{key}, authorKeys)
-	archivedKeys := idx.GetKeysByChangedFields("threads", map[string]bool{"archived": true})
+	archivedKeys := idx.getKeysByChangedFields(map[string]bool{"archived": true})
 	assert.ElementsMatch(t, []string{key}, archivedKeys)
 }
 
 func TestCacheIndex_QueryDependencyIndexWithLiteralSoftDelete(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	idx := cache.GlobalCacheIndex
+	ResetGlobalCacheIndex()
+	idx := GlobalCacheIndex
 
 	key := "list:threads:visible_for_user"
 	params := types.QueryParams{
@@ -132,15 +130,15 @@ func TestCacheIndex_QueryDependencyIndexWithLiteralSoftDelete(t *testing.T) {
 
 	idx.RegisterQuery("threads", key, params)
 
-	deps, found := idx.GetQueryDependenciesForKey(key)
+	deps, found := idx.getQueryDependenciesForKey(key)
 	assert.True(t, found)
 	assert.True(t, deps.WhereFields["deleted"])
 	assert.True(t, deps.WhereFields["user_id"])
 	assert.False(t, deps.WhereFields["*"])
 
-	deletedKeys := idx.GetKeysByChangedFields("threads", map[string]bool{"deleted": true})
+	deletedKeys := idx.getKeysByChangedFields(map[string]bool{"deleted": true})
 	assert.ElementsMatch(t, []string{key}, deletedKeys)
-	userKeys := idx.GetKeysByChangedFields("threads", map[string]bool{"user_id": true})
+	userKeys := idx.getKeysByChangedFields(map[string]bool{"user_id": true})
 	assert.ElementsMatch(t, []string{key}, userKeys)
 }
 
@@ -177,7 +175,7 @@ func TestParseOrderFields(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fields, uncertain := cache.ParseOrderFields(tc.order)
+			fields, uncertain := ParseOrderFields(tc.order)
 			assert.Equal(t, tc.wantFields, fields)
 			assert.Equal(t, tc.wantUncertain, uncertain)
 		})
@@ -254,15 +252,15 @@ func TestParseExactMatchFields(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := cache.ParseExactMatchFields(tc.params)
+			got := parseExactMatchFields(tc.params)
 			assert.Equal(t, tc.expect, got)
 		})
 	}
 }
 
 func TestCacheIndex_GetKeysByValue(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	idx := cache.GlobalCacheIndex
+	ResetGlobalCacheIndex()
+	idx := GlobalCacheIndex
 
 	table := "users"
 	key1 := "list:users:by_user_id_1"
@@ -280,33 +278,33 @@ func TestCacheIndex_GetKeysByValue(t *testing.T) {
 	idx.RegisterQuery(table, key4, params4)
 
 	t.Run("single value hit", func(t *testing.T) {
-		keys := idx.GetKeysByValue(table, "user_id", 1)
+		keys := idx.getKeysByValue(table, "user_id", 1)
 		assert.ElementsMatch(t, []string{key1}, keys)
 	})
 	t.Run("single value miss", func(t *testing.T) {
-		keys := idx.GetKeysByValue(table, "user_id", 99)
+		keys := idx.getKeysByValue(table, "user_id", 99)
 		assert.Empty(t, keys)
 	})
 	t.Run("multiple values", func(t *testing.T) {
-		keys := idx.GetKeysByValue(table, "status", "active")
+		keys := idx.getKeysByValue(table, "status", "active")
 		assert.ElementsMatch(t, []string{key3}, keys)
-		keys2 := idx.GetKeysByValue(table, "status", "inactive")
+		keys2 := idx.getKeysByValue(table, "status", "inactive")
 		assert.ElementsMatch(t, []string{key4}, keys2)
 	})
 	t.Run("different field", func(t *testing.T) {
-		keys := idx.GetKeysByValue(table, "nonexistent", "x")
+		keys := idx.getKeysByValue(table, "nonexistent", "x")
 		assert.Empty(t, keys)
 	})
 	// 跨表测试
 	idx.RegisterQuery("posts", "list:posts:by_user_id_1", types.QueryParams{Where: "user_id = ?", Args: []interface{}{1}})
-	keys := idx.GetKeysByValue("posts", "user_id", 1)
+	keys := idx.getKeysByValue("posts", "user_id", 1)
 	assert.ElementsMatch(t, []string{"list:posts:by_user_id_1"}, keys)
 }
 
 // Test Full-Table List Keys registration and retrieval
 func TestCacheIndex_FullTableListKeys(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	idx := cache.GlobalCacheIndex
+	ResetGlobalCacheIndex()
+	idx := GlobalCacheIndex
 
 	table := "users"
 	listKey1 := "list:users:all1"
@@ -319,14 +317,14 @@ func TestCacheIndex_FullTableListKeys(t *testing.T) {
 	idx.RegisterQuery(table, countKey, types.QueryParams{Where: "", Args: nil})
 	idx.RegisterQuery(table, "list:users:filtered", types.QueryParams{Where: "id = ?", Args: []interface{}{1}})
 
-	keys := idx.GetFullTableListKeys(table)
+	keys := idx.getFullTableListKeys(table)
 	assert.ElementsMatch(t, []string{listKey1, listKey2}, keys)
 }
 
 // Test Full-Table Count Keys registration and retrieval
 func TestCacheIndex_FullTableCountKeys(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	idx := cache.GlobalCacheIndex
+	ResetGlobalCacheIndex()
+	idx := GlobalCacheIndex
 
 	table := "users"
 	countKey := "count:users:all"
@@ -340,14 +338,14 @@ func TestCacheIndex_FullTableCountKeys(t *testing.T) {
 	// Register a full-table count key for a different table to ensure isolation
 	idx.RegisterQuery("posts", "count:posts:all", types.QueryParams{Where: "", Args: nil})
 
-	keys := idx.GetFullTableCountKeys(table)
+	keys := idx.getFullTableCountKeys(table)
 	assert.ElementsMatch(t, []string{countKey, precise}, keys)
 }
 
 // Test FieldIndex and valueIndex behaviors for mixed exact and non-exact conditions
 func TestCacheIndex_FieldIndexAndValueIndex(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	idx := cache.GlobalCacheIndex
+	ResetGlobalCacheIndex()
+	idx := GlobalCacheIndex
 
 	table := "items"
 	key := "list:items:by_id_and_age"
@@ -355,14 +353,14 @@ func TestCacheIndex_FieldIndexAndValueIndex(t *testing.T) {
 	idx.RegisterQuery(table, key, params)
 
 	// valueIndex should index only 'id' for exact match
-	idKeys := idx.GetKeysByValue(table, "id", 5)
+	idKeys := idx.getKeysByValue(table, "id", 5)
 	assert.ElementsMatch(t, []string{key}, idKeys)
 	// 'age' is non-exact operator, so valueIndex should not index it
-	ageKeys := idx.GetKeysByValue(table, "age", 30)
+	ageKeys := idx.getKeysByValue(table, "age", 30)
 	assert.Empty(t, ageKeys)
 
 	// FieldIndex should index both 'id' and 'age'
-	fieldMap, ok := idx.FieldIndex[table]
+	fieldMap, ok := idx.fieldIndex[table]
 	assert.True(t, ok, "Expected field index for table")
 	idFieldKeys, ok := fieldMap["id"]
 	assert.True(t, ok, "Expected field index entry for 'id'")
@@ -374,16 +372,16 @@ func TestCacheIndex_FieldIndexAndValueIndex(t *testing.T) {
 
 // Test IN clause valueIndex registration for multiple values
 func TestCacheIndex_INValueIndex(t *testing.T) {
-	cache.ResetGlobalCacheIndex()
-	idx := cache.GlobalCacheIndex
+	ResetGlobalCacheIndex()
+	idx := GlobalCacheIndex
 
 	table := "orders"
 	key := "list:orders:by_status_in"
 	params := types.QueryParams{Where: "status IN (?)", Args: []interface{}{[]string{"pending", "complete"}}}
 	idx.RegisterQuery(table, key, params)
 
-	pendingKeys := idx.GetKeysByValue(table, "status", "pending")
-	completeKeys := idx.GetKeysByValue(table, "status", "complete")
+	pendingKeys := idx.getKeysByValue(table, "status", "pending")
+	completeKeys := idx.getKeysByValue(table, "status", "complete")
 	assert.ElementsMatch(t, []string{key}, pendingKeys)
 	assert.ElementsMatch(t, []string{key}, completeKeys)
 }

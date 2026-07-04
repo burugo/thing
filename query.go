@@ -116,17 +116,13 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 	// 3. Check cache (using a generic Get method, assuming it returns string)
 	cacheValStr, cacheErr := cr.thing.cache.Get(cr.thing.ctx, cacheKey)
 	if cacheErr == nil {
-		// Cache hit
-		// log.Printf("CACHE HIT: Count Key: %s", cacheKey)
 		count, convErr := strconv.ParseInt(cacheValStr, 10, 64)
 		if convErr == nil {
 			cr.cachedCount = count
 			cr.hasLoadedCount = true
 			return count, nil
 		} else {
-			// Invalid data in cache, proceed to DB query
-			log.Printf("WARN: Invalid count value found in cache for key %s: %s. Error: %v", cacheKey, cacheValStr, convErr)
-			// Optionally delete the invalid cache entry here
+			log.Warnf("invalid count value found in cache for key %s: %s: %v", cacheKey, cacheValStr, convErr)
 			_ = cr.thing.cache.Delete(cr.thing.ctx, cacheKey)
 		}
 	}
@@ -139,12 +135,12 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 		cr.hasLoadedCount = true
 		cacheSetErr := cr.thing.cache.Set(cr.thing.ctx, cacheKey, strconv.FormatInt(count, 10), getGlobalCacheTTL())
 		if cacheSetErr != nil {
-			log.Printf("WARN: Failed to cache count from list cache for key %s: %v", cacheKey, cacheSetErr)
+			log.Warnf("failed to cache count from list cache for key %s: %v", cacheKey, cacheSetErr)
 		}
 		cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, cacheKey, toInternalQueryParams(cr.params))
 		return count, nil
 	} else if idsErr != nil && !errors.Is(idsErr, common.ErrNotFound) && !errors.Is(idsErr, common.ErrQueryCacheNoneResult) {
-		log.Printf("WARN: Cache GetQueryIDs error for list key %s while deriving count: %v. Proceeding to DB count.", listCacheKey, idsErr)
+		log.Warnf("cache GetQueryIDs error for list key %s while deriving count: %v", listCacheKey, idsErr)
 	}
 
 	// 4. Cache miss or error, query database
@@ -160,18 +156,17 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 	}
 	dbCount, dbErr := cr.thing.db.GetCount(cr.thing.ctx, cr.thing.info.TableName, countParams.Where, countParams.Args)
 	if dbErr != nil {
-		log.Printf("DB ERROR: Count query failed: %v", dbErr)
+		log.Errorf("count query failed: %v", dbErr)
 		return 0, fmt.Errorf("database count query failed: %w", dbErr)
 	}
 
 	// 5. Store result in memory and cache
-	// log.Printf("DB HIT: Count Key: %s, Count: %d", cacheKey, dbCount)
 	cr.cachedCount = dbCount
 	cr.hasLoadedCount = true
 
 	cacheSetErr := cr.thing.cache.Set(cr.thing.ctx, cacheKey, strconv.FormatInt(dbCount, 10), getGlobalCacheTTL())
 	if cacheSetErr != nil {
-		log.Printf("WARN: Failed to cache count for key %s: %v", cacheKey, cacheSetErr)
+		log.Warnf("failed to cache count for key %s: %v", cacheKey, cacheSetErr)
 	}
 
 	// Register the count key
@@ -205,10 +200,10 @@ func (cr *CachedResult[T]) CountPrecise() (int64, error) {
 		if count, convErr := strconv.ParseInt(valStr, 10, 64); convErr == nil {
 			return count, nil
 		}
-		log.Printf("WARN: Invalid precise count value in cache for key %s: %s", preciseKey, valStr)
+		log.Warnf("invalid precise count value in cache for key %s: %s", preciseKey, valStr)
 		_ = cr.thing.cache.Delete(cr.thing.ctx, preciseKey)
 	} else if !errors.Is(err, common.ErrNotFound) {
-		log.Printf("WARN: Cache Get error for precise count key %s: %v. Proceeding to recompute.", preciseKey, err)
+		log.Warnf("cache Get error for precise count key %s: %v", preciseKey, err)
 	}
 
 	// 2. If the list cache holds the complete (KeepItem-filtered) result set, its
@@ -217,7 +212,7 @@ func (cr *CachedResult[T]) CountPrecise() (int64, error) {
 	if cachedIDs, idsErr := cr.thing.cache.GetQueryIDs(cr.thing.ctx, listCacheKey); idsErr == nil && len(cachedIDs) < cacheListCountLimit {
 		return cr.cachePreciseCount(preciseKey, int64(len(cachedIDs)))
 	} else if idsErr != nil && !errors.Is(idsErr, common.ErrNotFound) && !errors.Is(idsErr, common.ErrQueryCacheNoneResult) {
-		log.Printf("WARN: Cache GetQueryIDs error for list key %s while deriving precise count: %v. Proceeding to full scan.", listCacheKey, idsErr)
+		log.Warnf("cache GetQueryIDs error for list key %s while deriving precise count: %v", listCacheKey, idsErr)
 	}
 
 	// 3. Full scan: page through all matching IDs and count those kept by KeepItem.
@@ -232,7 +227,7 @@ func (cr *CachedResult[T]) CountPrecise() (int64, error) {
 // registers it for invalidation.
 func (cr *CachedResult[T]) cachePreciseCount(preciseKey string, count int64) (int64, error) {
 	if err := cr.thing.cache.Set(cr.thing.ctx, preciseKey, strconv.FormatInt(count, 10), getGlobalCacheTTL()); err != nil {
-		log.Printf("WARN: Failed to cache precise count for key %s: %v", preciseKey, err)
+		log.Warnf("failed to cache precise count for key %s: %v", preciseKey, err)
 	}
 	cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, preciseKey, toInternalQueryParams(cr.params))
 	return count, nil
@@ -312,7 +307,6 @@ func (cr *CachedResult[T]) _fetch() error {
 
 	cr.cachedIDs = ids
 	cr.hasLoadedIDs = true
-	// log.Printf("Internal fetch completed. Loaded %d IDs.", len(ids))
 	return nil
 }
 
@@ -327,7 +321,8 @@ func (cr *CachedResult[T]) _fetch_ids_from_db(offset, limit int) ([]int64, error
 
 func (cr *CachedResult[T]) fetchIDsFromExecutor(ctx context.Context, executor interface {
 	Select(context.Context, interface{}, string, ...interface{}) error
-}, offset, limit int) ([]int64, error) {
+}, offset, limit int,
+) ([]int64, error) {
 	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
 		return nil, errors.New("fetchIDsFromExecutor: CachedResult not properly initialized")
 	}
@@ -351,11 +346,11 @@ func (cr *CachedResult[T]) fetchIDsFromExecutor(ctx context.Context, executor in
 	var fetchedIDs []int64
 	dbErr := executor.Select(ctx, &fetchedIDs, queryWithPagination, args...)
 	if dbErr != nil {
-		log.Printf("DB ERROR: Fetching IDs with offset %d, limit %d failed: %v", offset, limit, dbErr)
+		log.Errorf("fetching IDs with offset %d, limit %d failed: %v", offset, limit, dbErr)
 		return nil, fmt.Errorf("database query for IDs with offset %d, limit %d failed: %w", offset, limit, dbErr)
 	}
 
-	log.Printf("DB QUERY: Fetched %d IDs with offset %d, limit %d", len(fetchedIDs), offset, limit)
+	log.Debugf("fetched %d IDs with offset %d, limit %d", len(fetchedIDs), offset, limit)
 	return fetchedIDs, nil
 }
 
@@ -372,18 +367,15 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 	// 2. Check Cache directly using GetQueryIDs
 	cachedIDs, idsCacheErr := cr.thing.cache.GetQueryIDs(cr.thing.ctx, listCacheKey)
 	if idsCacheErr == nil {
-		// Cache hit
-		// log.Printf("CACHE HIT: List Key: %s (%d IDs)", listCacheKey, len(cachedIDs))
 		return cachedIDs, nil // Cache hit with actual IDs or empty slice
 	}
 
 	// 3. Handle Cache Miss or Error
 	if errors.Is(idsCacheErr, common.ErrNotFound) || errors.Is(idsCacheErr, common.ErrQueryCacheNoneResult) {
-		// Normal cache miss or explicit none result found
-		// log.Printf("CACHE MISS/NoneResult: List Key: %s (Error: %v)", listCacheKey, idsCacheErr)
+		// Normal cache miss or explicit none result found.
 	} else { // Handle unexpected errors
 		// Log unexpected errors but treat as cache miss
-		log.Printf("WARN: Cache GetQueryIDs error for list key %s: %v. Proceeding to DB query.", listCacheKey, idsCacheErr)
+		log.Warnf("cache GetQueryIDs error for list key %s: %v", listCacheKey, idsCacheErr)
 	}
 
 	// 4. Cache Miss: Query Database and filter results
@@ -406,7 +398,7 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 	for len(validIDs) < cacheListCountLimit {
 		iterationCount++
 		if iterationCount > maxIterations {
-			log.Printf("WARN: Reached maximum number of iterations (%d) in _fetch_data. Returning %d valid IDs found so far.",
+			log.Warnf("reached maximum number of iterations (%d) in _fetch_data, returning %d valid IDs found so far",
 				maxIterations, len(validIDs))
 			break
 		}
@@ -436,7 +428,7 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 			// Get models for these IDs to check KeepItem()
 			models, modelsErr := cr.thing.ByIDs(batchIDs)
 			if modelsErr != nil {
-				log.Printf("WARN: Failed to fetch models for IDs: %v", modelsErr)
+				log.Warnf("failed to fetch models for IDs: %v", modelsErr)
 				// Continue with next batch
 				currentOffset += len(batchIDs)
 				continue
@@ -473,12 +465,9 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 	}
 
 	// 5. Handle filtered DB results and cache appropriately
-	// log.Printf("DB HIT: List Key: %s, Found %d valid IDs after filtering. Caching IDs.", listCacheKey, len(validIDs))
-	// Use the helper function to store the list (works for empty lists too)
-	// cacheSetErr := cache.SetCachedListIDs(cr.thing.ctx, cr.thing.cache, listCacheKey, validIDs, getGlobalCacheTTL()) // Use helper
 	cacheSetErr := cr.thing.cache.SetQueryIDs(cr.thing.ctx, listCacheKey, validIDs, getGlobalCacheTTL())
 	if cacheSetErr != nil {
-		log.Printf("WARN: Failed to cache list IDs for key %s: %v", listCacheKey, cacheSetErr) // Log remains the same
+		log.Warnf("failed to cache list IDs for key %s: %v", listCacheKey, cacheSetErr)
 	}
 	// Register the list key
 	cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, listCacheKey, toInternalQueryParams(cr.params))
@@ -489,7 +478,7 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 		countStr := strconv.FormatInt(int64(len(validIDs)), 10) // Correctly gets "0" if len is 0
 		countSetErr := cr.thing.cache.Set(cr.thing.ctx, countCacheKey, countStr, getGlobalCacheTTL())
 		if countSetErr != nil {
-			log.Printf("WARN: Failed to update count cache (key: %s) after list fetch: %v", countCacheKey, countSetErr)
+			log.Warnf("failed to update count cache (key: %s) after list fetch: %v", countCacheKey, countSetErr)
 		}
 		// Register the count key
 		cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, countCacheKey, toInternalQueryParams(cr.params))
@@ -497,7 +486,8 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 	return validIDs, nil // Return filtered valid IDs (or empty slice)
 }
 
-// invalidateCache invalidates both the list and count cache for the current query./ This is used when we detect inconsistencies in the cached data.
+// invalidateCache invalidates both the list and count cache for the current query.
+// This is used when we detect inconsistencies in the cached data.
 func (cr *CachedResult[T]) invalidateCache() error {
 	if cr.thing == nil || cr.thing.cache == nil {
 		return errors.New("invalidateCache: CachedResult not properly initialized")
@@ -508,7 +498,7 @@ func (cr *CachedResult[T]) invalidateCache() error {
 
 	deleteErr := cr.thing.cache.Delete(cr.thing.ctx, listCacheKey)
 	if deleteErr != nil && !errors.Is(deleteErr, common.ErrNotFound) {
-		log.Printf("WARN: Failed to invalidate list cache for key %s: %v", listCacheKey, deleteErr)
+		log.Warnf("failed to invalidate list cache for key %s: %v", listCacheKey, deleteErr)
 	}
 
 	// 2. Invalidate count cache
@@ -516,7 +506,7 @@ func (cr *CachedResult[T]) invalidateCache() error {
 
 	deleteErr = cr.thing.cache.Delete(cr.thing.ctx, countCacheKey)
 	if deleteErr != nil && !errors.Is(deleteErr, common.ErrNotFound) {
-		log.Printf("WARN: Failed to invalidate count cache for key %s: %v", countCacheKey, deleteErr)
+		log.Warnf("failed to invalidate count cache for key %s: %v", countCacheKey, deleteErr)
 	}
 
 	// 3. Reset in-memory cache state to trigger reload on next access
@@ -552,14 +542,13 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 
 	// Handle case where query yielded no results initially
 	if len(cr.cachedIDs) == 0 {
-		// log.Printf("Fetch: No cached IDs found for query.")
 		return []T{}, nil
 	}
 
 	// Get total count for this query to determine if there are more records to fetch
 	totalCount, err := cr.Count()
 	if err != nil {
-		log.Printf("WARN: Failed to get total count for query: %v. Will proceed with available IDs.", err)
+		log.Warnf("failed to get total count for query: %v", err)
 		// Even if count fails, we can still use cachedIDs
 		totalCount = int64(len(cr.cachedIDs))
 	}
@@ -592,7 +581,6 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 
 			endOffset := nextFetchOffset + actualFetchLimit
 			idsToCheck = cr.cachedIDs[nextFetchOffset:endOffset]
-			// log.Printf("Fetch Iteration: Using %d cached IDs [%d:%d], need %d more results (source: %s)",
 
 		case int64(nextFetchOffset) < totalCount:
 			// Still have more data in the database according to total count
@@ -605,11 +593,8 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 				return nil, fmt.Errorf("failed to fetch additional IDs from database: %w", dbErr)
 			}
 
-			// log.Printf("Fetch Iteration: Fetched %d IDs from database, need %d more results (source: %s)",
-
 		default:
 			// Reached the end of total records
-			// log.Printf("Fetch Iteration: Reached end of all results (%d total)", totalCount)
 		}
 
 		if len(idsToCheck) == 0 {
@@ -620,7 +605,7 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 		// Pass preloads from the query params to ByIDs to support relationship loading
 		models, err := cr.thing.ByIDs(idsToCheck, cr.params.Preloads...)
 		if err != nil {
-			log.Printf("WARN: Fetch Iteration: ByIDs failed: %v", err)
+			log.Warnf("fetch iteration ByIDs failed: %v", err)
 
 			// If fetching from cache failed, invalidate cache
 			if fetchSource == "Cache" && !cacheInvalidated {
@@ -632,7 +617,7 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 				continue
 			}
 
-			nextFetchOffset += len(idsToCheck) // Still advance $start
+			nextFetchOffset += len(idsToCheck) // Still advance offset.
 			nextFetchLimit = remainingNeeded   // Set next limit to remaining need
 			continue
 		}
@@ -681,20 +666,18 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 
 		// checks if we need more and if there's anything left to fetch
 		if remainingNeeded == 0 {
-			// log.Printf("Fetch Iteration: Collected all %d needed items", limit)
 			break
 		}
-
-		// log.Printf("Fetch Iteration: Got %d/%d items so far, need %d more. Next fetch: offset=%d, limit=%d",
 	}
 
-	log.Printf("Fetch: Returning %d/%d requested results", len(finalResults), limit)
+	log.Debugf("Fetch returning %d/%d requested results", len(finalResults), limit)
 	return finalResults, nil
 }
 
 func (cr *CachedResult[T]) countFromExecutor(ctx context.Context, executor interface {
 	Select(context.Context, interface{}, string, ...interface{}) error
-}) (int64, error) {
+},
+) (int64, error) {
 	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
 		return 0, errors.New("Count: CachedResult not properly initialized")
 	}
@@ -717,7 +700,8 @@ func (cr *CachedResult[T]) countFromExecutor(ctx context.Context, executor inter
 
 func (cr *CachedResult[T]) fetchFromExecutor(ctx context.Context, executor interface {
 	Select(context.Context, interface{}, string, ...interface{}) error
-}, offset, limit int) ([]T, error) {
+}, offset, limit int,
+) ([]T, error) {
 	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
 		return nil, errors.New("Fetch: CachedResult not properly initialized")
 	}
@@ -758,18 +742,15 @@ func (cr *CachedResult[T]) All() ([]T, error) {
 
 	// 2. If count is zero, return empty slice
 	if count == 0 {
-		// log.Printf("All: Count is zero, returning empty slice.")
 		return []T{}, nil
 	}
 
 	// 3. Fetch all records using Fetch(0, count)
-	// log.Printf("All: Fetching %d records...", count)
 	results, err := cr.Fetch(0, int(count))
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch %d records for All(): %w", count, err)
 	}
 
-	// log.Printf("All: Successfully fetched %d records.", len(results))
 	// Store the results and mark as loaded
 	cr.all = results
 	cr.hasLoadedAll = true

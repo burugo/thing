@@ -114,7 +114,7 @@ func formatDefaultValueForSQL(defaultValue string, goKind reflect.Kind, dialect 
 		// Users might intend DB-specific functions (e.g., CURRENT_TIMESTAMP), which this basic formatter doesn't handle.
 		// Returning an error or a clear indication of unsupported type might be best.
 		// For now, we'll log a warning and not apply a default, effectively making it an error for this formatter.
-		log.Printf("Warning: Default value for Go kind %s (value: '%s') is not directly supported by formatDefaultValueForSQL. Default will not be applied.", goKind.String(), defaultValue)
+		log.Warnf("Default value for Go kind %s (value: '%s') is not directly supported by formatDefaultValueForSQL. Default will not be applied.", goKind.String(), defaultValue)
 		return "", fmt.Errorf("unsupported Go kind for default value: %s", goKind.String())
 	}
 }
@@ -171,7 +171,7 @@ func GenerateCreateTableSQL(info *ModelInfo, dialect string) (string, error) {
 				constraints = append(constraints, "DEFAULT "+formattedDefault)
 			} else {
 				// Log the error but continue, the column will be created without default
-				log.Printf("Warning: Failed to format default value for column %s ('%s'): %v. Column will be created without this default.", col, *f.DefaultValue, err)
+				log.Warnf("Failed to format default value for column %s ('%s'): %v. Column will be created without this default.", col, *f.DefaultValue, err)
 			}
 		}
 
@@ -207,7 +207,7 @@ func GenerateCreateTableSQL(info *ModelInfo, dialect string) (string, error) {
 					idxName = fmt.Sprintf("idx_%s_%s", tableName, idx.Columns[0])
 				}
 			} else if idxName == "" && len(idx.Columns) > 1 {
-				log.Printf("Warning (CREATE): Composite index on table '%s' columns [%s] has no explicit name and will be skipped.", tableName, strings.Join(idx.Columns, ", "))
+				log.Warnf("Composite index on table '%s' columns [%s] has no explicit name and will be skipped.", tableName, strings.Join(idx.Columns, ", "))
 				continue
 			}
 			idx.Name = idxName
@@ -215,7 +215,7 @@ func GenerateCreateTableSQL(info *ModelInfo, dialect string) (string, error) {
 			if existing, ok := mergedIndexes[idxName]; ok {
 				// Index name exists, merge columns (ensure unique)
 				if existing.Unique != unique {
-					log.Printf("Warning (CREATE): Conflicting uniqueness for index name '%s' on table '%s'. Skipping merge.", idxName, tableName)
+					log.Warnf("Conflicting uniqueness for index name '%s' on table '%s'. Skipping merge.", idxName, tableName)
 					continue
 				}
 				if existing.Where != idx.Where {
@@ -323,7 +323,7 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 				if err == nil {
 					colConstraints = append(colConstraints, "DEFAULT "+formattedDefault)
 				} else {
-					log.Printf("Warning: Failed to format default value for new column %s ('%s'): %v. Column will be added without this default.", col, *f.DefaultValue, err)
+					log.Warnf("Failed to format default value for new column %s ('%s'): %v. Column will be added without this default.", col, *f.DefaultValue, err)
 				}
 			}
 			// TODO: Consider NOT NULL constraints for new columns. If NOT NULL and no DEFAULT, DB might error or require specific handling.
@@ -403,7 +403,7 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 					idxName = fmt.Sprintf("idx_%s_%s", tableName, idx.Columns[0])
 				}
 			} else if idxName == "" && len(idx.Columns) > 1 {
-				log.Printf("Warning (ALTER): Composite index on table '%s' columns [%s] has no explicit name and will be skipped.", tableName, strings.Join(idx.Columns, ", "))
+				log.Warnf("Composite index on table '%s' columns [%s] has no explicit name and will be skipped.", tableName, strings.Join(idx.Columns, ", "))
 				continue
 			}
 			idx.Name = idxName
@@ -411,11 +411,11 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 			mapKey := idxName // Use generated or provided name as map key
 			if existing, ok := modelIndexes[mapKey]; ok {
 				if existing.Unique != unique {
-					log.Printf("Warning (ALTER): Conflicting uniqueness for index name '%s' on table '%s'. Skipping definition.", mapKey, tableName)
+					log.Warnf("Conflicting uniqueness for index name '%s' on table '%s'. Skipping definition.", mapKey, tableName)
 					continue
 				}
 				if !equalStringSlice(existing.Columns, idx.Columns) {
-					log.Printf("Warning (ALTER): Index name '%s' on table '%s' used for different column sets? Skipping definition.", mapKey, tableName)
+					log.Warnf("Index name '%s' on table '%s' used for different column sets? Skipping definition.", mapKey, tableName)
 					continue
 				}
 				if existing.Where != idx.Where {
@@ -448,19 +448,16 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 
 	// Find indexes to ADD
 	for name, mIdx := range modelIndexes {
-		// log.Printf("[DEBUG ALTER ADD] Checking model index: Name='%s', Unique=%v, Columns=%v", name, mIdx.Unique, mIdx.Columns)
 		if dbIdx, exists := dbIndexes[name]; !exists {
-			// log.Printf("[DEBUG ALTER ADD] Index '%s' not in DB. Generating CREATE statement.", name)
 			// Index exists in model but not in DB -> ADD
 			createSQL := generateCreateIndexSQL(tableName, mIdx.Name, mIdx.Columns, mIdx.Unique, mIdx.Where, dialect)
 			sqls = append(sqls, createSQL)
 		} else {
-			// log.Printf("[DEBUG ALTER ADD] Index '%s' exists in DB. Checking for changes.", name)
 			// Index exists in both: Check for changes (Unique status or Columns)
 			// Note: Changing columns usually requires DROP + ADD, handled below by drop logic first.
 			whereChanged := !indexWhereMatches(mIdx.Where, dbIdx.Where)
 			if mIdx.Unique != dbIdx.Unique {
-				log.Printf("Info (ALTER): Index '%s' on table '%s' needs uniqueness change (requires DROP+ADD).", name, tableName)
+				log.Infof("Index '%s' on table '%s' needs uniqueness change (requires DROP+ADD).", name, tableName)
 				dropSQL := generateDropIndexSQL(tableName, name, dialect)
 				// Avoid adding duplicate drop/create if columns also changed
 				if !containsSQL(sqls, dropSQL) {
@@ -472,7 +469,7 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 				}
 			} else if !equalStringSlice(mIdx.Columns, dbIdx.Columns) || whereChanged {
 				// Columns differ, requires DROP + ADD
-				log.Printf("Info (ALTER): Index '%s' on table '%s' needs definition change (requires DROP+ADD). Model:[%s WHERE %s], DB:[%s WHERE %s]", name, tableName, strings.Join(mIdx.Columns, ","), mIdx.Where, strings.Join(dbIdx.Columns, ","), dbIdx.Where)
+				log.Infof("Index '%s' on table '%s' needs definition change (requires DROP+ADD). Model:[%s WHERE %s], DB:[%s WHERE %s]", name, tableName, strings.Join(mIdx.Columns, ","), mIdx.Where, strings.Join(dbIdx.Columns, ","), dbIdx.Where)
 				dropSQL := generateDropIndexSQL(tableName, name, dialect)
 				if !containsSQL(sqls, dropSQL) {
 					sqls = append(sqls, dropSQL)
@@ -505,7 +502,7 @@ func GenerateAlterTableSQL(modelInfo *ModelInfo, tableInfo *TableInfo, dialect s
 				// Index columns/type match a model index, but the name is different.
 				// This suggests a rename occurred OR the DB index uses a default name while model uses explicit.
 				// Avoid dropping the DB index in this case. A RENAME would be ideal but complex.
-				log.Printf("Info (ALTER): Index '%s' on table '%s' seems to match model index '%s' with different name. Skipping drop.", name, tableName, potentialModelMatchName)
+				log.Infof("Index '%s' on table '%s' seems to match model index '%s' with different name. Skipping drop.", name, tableName, potentialModelMatchName)
 				shouldDrop = false
 			}
 

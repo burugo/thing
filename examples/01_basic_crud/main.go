@@ -23,7 +23,9 @@ type User struct {
 
 func main() {
 	// Configure Thing ORM (in-memory DB and cache for demo)
-	thing.Configure()
+	if err := thing.Configure(); err != nil {
+		log.Fatal(err)
+	}
 
 	// Auto-migrate User table
 	if err := thing.AutoMigrate(&User{}); err != nil {

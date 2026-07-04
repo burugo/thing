@@ -15,13 +15,13 @@ import (
 // table/index names, so this is a defense-in-depth measure.
 var validIdentifierRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
-// SQLiteIntrospector implements schema.Introspector for SQLite.
-type SQLiteIntrospector struct {
+// introspector implements schema.Introspector for SQLite.
+type introspector struct {
 	DB *sql.DB
 }
 
 // GetTableInfo introspects the given table and returns its schema info (SQLite).
-func (si *SQLiteIntrospector) GetTableInfo(ctx context.Context, tableName string) (*schema.TableInfo, error) {
+func (si *introspector) GetTableInfo(ctx context.Context, tableName string) (*schema.TableInfo, error) {
 	if si.DB == nil {
 		return nil, fmt.Errorf("SQLiteIntrospector: DB is nil")
 	}
@@ -146,7 +146,7 @@ func (si *SQLiteIntrospector) GetTableInfo(ctx context.Context, tableName string
 	}, nil
 }
 
-func (si *SQLiteIntrospector) getIndexWhere(ctx context.Context, indexName string) (string, error) {
+func (si *introspector) getIndexWhere(ctx context.Context, indexName string) (string, error) {
 	var createSQL sql.NullString
 	if err := si.DB.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", indexName).Scan(&createSQL); err != nil {
 		return "", fmt.Errorf("sqlite_master index sql failed for %s: %w", indexName, err)
