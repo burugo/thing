@@ -3,7 +3,9 @@
 package utils
 
 import (
+	"bytes"
 	"encoding/gob"
+	"fmt"
 	"reflect"
 	"regexp"
 	"sort"
@@ -227,4 +229,130 @@ func RegisterTypeRecursive(t reflect.Type) {
 		// Register the field type and all its nested types
 		registerFieldTypeRecursive(ft)
 	}
+}
+
+// CloneForCache returns a deep copy suitable for storing in or reading from the
+// in-process cache. It preserves copy isolation for mutable values; if reflection
+// cannot safely clone a type, it falls back to gob round-tripping.
+func CloneForCache(value interface{}) (interface{}, error) {
+	if value == nil {
+		return nil, nil
+	}
+	cloned, ok := cloneReflectValue(reflect.ValueOf(value))
+	if ok {
+		return cloned.Interface(), nil
+	}
+	return gobCloneInterface(value)
+}
+
+func cloneReflectValue(v reflect.Value) (reflect.Value, bool) {
+	if !v.IsValid() {
+		return reflect.Value{}, true
+	}
+	switch v.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String:
+		return v, true
+	case reflect.Pointer:
+		if v.IsNil() {
+			return reflect.Zero(v.Type()), true
+		}
+		clonedElem, ok := cloneReflectValue(v.Elem())
+		if !ok {
+			return reflect.Value{}, false
+		}
+		ptr := reflect.New(v.Type().Elem())
+		ptr.Elem().Set(clonedElem)
+		return ptr, true
+	case reflect.Interface:
+		if v.IsNil() {
+			return reflect.Zero(v.Type()), true
+		}
+		clonedElem, ok := cloneReflectValue(v.Elem())
+		if !ok {
+			return reflect.Value{}, false
+		}
+		if clonedElem.Type().AssignableTo(v.Type()) {
+			return clonedElem, true
+		}
+		out := reflect.New(v.Type()).Elem()
+		out.Set(clonedElem)
+		return out, true
+	case reflect.Slice:
+		if v.IsNil() {
+			return reflect.Zero(v.Type()), true
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := 0; i < v.Len(); i++ {
+			clonedElem, ok := cloneReflectValue(v.Index(i))
+			if !ok {
+				return reflect.Value{}, false
+			}
+			out.Index(i).Set(clonedElem)
+		}
+		return out, true
+	case reflect.Array:
+		out := reflect.New(v.Type()).Elem()
+		for i := 0; i < v.Len(); i++ {
+			clonedElem, ok := cloneReflectValue(v.Index(i))
+			if !ok {
+				return reflect.Value{}, false
+			}
+			out.Index(i).Set(clonedElem)
+		}
+		return out, true
+	case reflect.Map:
+		if v.IsNil() {
+			return reflect.Zero(v.Type()), true
+		}
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			clonedKey, ok := cloneReflectValue(iter.Key())
+			if !ok {
+				return reflect.Value{}, false
+			}
+			clonedValue, ok := cloneReflectValue(iter.Value())
+			if !ok {
+				return reflect.Value{}, false
+			}
+			out.SetMapIndex(clonedKey, clonedValue)
+		}
+		return out, true
+	case reflect.Struct:
+		if v.Type().PkgPath() == "time" && v.Type().Name() == "Time" {
+			return v, true
+		}
+		out := reflect.New(v.Type()).Elem()
+		for i := 0; i < v.NumField(); i++ {
+			field := v.Field(i)
+			if !out.Field(i).CanSet() || !field.CanInterface() {
+				return reflect.Value{}, false
+			}
+			clonedField, ok := cloneReflectValue(field)
+			if !ok {
+				return reflect.Value{}, false
+			}
+			out.Field(i).Set(clonedField)
+		}
+		return out, true
+	default:
+		return reflect.Value{}, false
+	}
+}
+
+func gobCloneInterface(value interface{}) (interface{}, error) {
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(&value); err != nil {
+		return nil, fmt.Errorf("gob clone encode failed: %w", err)
+	}
+	var cloned interface{}
+	if err := gob.NewDecoder(&buf).Decode(&cloned); err != nil {
+		return nil, fmt.Errorf("gob clone decode failed: %w", err)
+	}
+	return cloned, nil
 }

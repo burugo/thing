@@ -13,11 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Add a helper method to the mockCacheClient to format IDs for testing cache keys
-func (m *mockCacheClient) FormatID(id int64) string {
-	return fmt.Sprintf("%d", id)
-}
-
 func TestThing_ByID_Cache_MissAndSet(t *testing.T) {
 	th, mockCache, _, cleanup := setupCacheTest[*User](t)
 	defer cleanup()

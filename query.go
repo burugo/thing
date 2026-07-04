@@ -1,6 +1,7 @@
 package thing
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -97,6 +98,9 @@ func (cr *CachedResult[T]) generateListCacheKey() string {
 // Count returns the total number of records matching the query.
 // It utilizes caching to avoid redundant database calls.
 func (cr *CachedResult[T]) Count() (int64, error) {
+	if cr.thing != nil && cr.thing.inTransaction() {
+		return cr.countFromExecutor(cr.thing.ctx, cr.thing.txExecutor())
+	}
 	if cr.thing == nil || cr.thing.cache == nil || cr.thing.db == nil {
 		return 0, errors.New("Count: CachedResult not properly initialized")
 	}
@@ -318,6 +322,18 @@ func (cr *CachedResult[T]) _fetch_ids_from_db(offset, limit int) ([]int64, error
 	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
 		return nil, errors.New("_fetch_ids_from_db: CachedResult not properly initialized")
 	}
+	return cr.fetchIDsFromExecutor(cr.thing.ctx, cr.thing.db, offset, limit)
+}
+
+func (cr *CachedResult[T]) fetchIDsFromExecutor(ctx context.Context, executor interface {
+	Select(context.Context, interface{}, string, ...interface{}) error
+}, offset, limit int) ([]int64, error) {
+	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
+		return nil, errors.New("fetchIDsFromExecutor: CachedResult not properly initialized")
+	}
+	if executor == nil {
+		return nil, errors.New("fetchIDsFromExecutor: executor is nil")
+	}
 
 	// Always handle soft delete at the query layer
 	where := cr.params.Where
@@ -333,7 +349,7 @@ func (cr *CachedResult[T]) _fetch_ids_from_db(offset, limit int) ([]int64, error
 
 	// Execute the query
 	var fetchedIDs []int64
-	dbErr := cr.thing.db.Select(cr.thing.ctx, &fetchedIDs, queryWithPagination, args...)
+	dbErr := executor.Select(ctx, &fetchedIDs, queryWithPagination, args...)
 	if dbErr != nil {
 		log.Printf("DB ERROR: Fetching IDs with offset %d, limit %d failed: %v", offset, limit, dbErr)
 		return nil, fmt.Errorf("database query for IDs with offset %d, limit %d failed: %w", offset, limit, dbErr)
@@ -515,6 +531,9 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 	if cr.Err != nil {
 		return nil, cr.Err
 	}
+	if cr.thing != nil && cr.thing.inTransaction() {
+		return cr.fetchFromExecutor(cr.thing.ctx, cr.thing.txExecutor(), offset, limit)
+	}
 	if cr.thing == nil || cr.thing.cache == nil || cr.thing.db == nil {
 		return nil, errors.New("Fetch: CachedResult not properly initialized")
 	}
@@ -664,6 +683,56 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 
 	log.Printf("Fetch: Returning %d/%d requested results", len(finalResults), limit)
 	return finalResults, nil
+}
+
+func (cr *CachedResult[T]) countFromExecutor(ctx context.Context, executor interface {
+	Select(context.Context, interface{}, string, ...interface{}) error
+}) (int64, error) {
+	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
+		return 0, errors.New("Count: CachedResult not properly initialized")
+	}
+	var count int64
+	currentOffset := 0
+	const batchSize = 500
+	for {
+		ids, err := cr.fetchIDsFromExecutor(ctx, executor, currentOffset, batchSize)
+		if err != nil {
+			return 0, err
+		}
+		count += int64(len(ids))
+		if len(ids) < batchSize {
+			break
+		}
+		currentOffset += len(ids)
+	}
+	return count, nil
+}
+
+func (cr *CachedResult[T]) fetchFromExecutor(ctx context.Context, executor interface {
+	Select(context.Context, interface{}, string, ...interface{}) error
+}, offset, limit int) ([]T, error) {
+	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
+		return nil, errors.New("Fetch: CachedResult not properly initialized")
+	}
+	ids, err := cr.fetchIDsFromExecutor(ctx, executor, offset, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return []T{}, nil
+	}
+	models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]T, 0, len(ids))
+	for _, id := range ids {
+		model, found := models[id]
+		if found && (cr.params.IncludeDeleted || model.KeepItem()) {
+			results = append(results, model)
+		}
+	}
+	return results, nil
 }
 
 // All retrieves all records matching the query.

@@ -41,6 +41,7 @@ Thing[T] ───────────────────────�
 | File | Lines | Purpose |
 |------|------:|---------|
 | `thing.go` | 120 | `Thing[T]` struct, `New`, `Use`, `WithContext` constructors |
+| `transaction.go` | ~240 | `Transaction`, `TxSession`, `UseTx`, table-level invalidation escape hatch |
 | `interfaces.go` | 84 | Core interfaces: `Model`, `DBAdapter`, `CacheClient`, `SQLBuilder`, `Dialector` |
 | `config.go` | 141 | Global config (`Configure`, `ConfigureWithConfig`), atomic TTL (`getGlobalCacheTTL`) |
 | `crud.go` | 781 | `Save`, `ByID`, `ByIDs`, `Delete`, `SaveMany`, `DeleteMany`, `fetchModelsByIDsInternal` |
@@ -53,6 +54,7 @@ Thing[T] ───────────────────────�
 | `migrate.go` | 113 | `AutoMigrate`, `GenerateMigrationSQL`, introspector registry |
 | `index.go` | 14 | `Index` struct and `IndexProvider` interface for programmatic indexes |
 | `logging.go` | 37 | Log level/logger configuration (`SetLogLevel`, `SetLogger`) |
+| `thingtest/` | ~450 | Public cache test doubles (`NewNoOpCache`, `NewMockCache`) |
 
 ## Internal Packages
 

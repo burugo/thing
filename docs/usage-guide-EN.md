@@ -163,6 +163,52 @@ Prefer `ByID` and `ByIDs` for entity reads. They are the main model-cache path a
 
 `SaveMany` and `DeleteMany` keep the normal Thing lifecycle behavior, but group the database writes into one transaction. Model and query caches are updated only after the transaction commits.
 
+## Transactions
+
+Use `thing.Transaction` for cross-model writes. Handles created with `thing.UseTx` run on the same transaction; their cache updates and invalidations happen only after commit. If the callback returns an error or panics, the transaction rolls back and caches are not touched.
+
+```go
+err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
+	users, err := thing.UseTx[*User](tx)
+	if err != nil {
+		return err
+	}
+	books, err := thing.UseTx[*Book](tx)
+	if err != nil {
+		return err
+	}
+
+	user := &User{Name: "Alice"}
+	if err := users.Save(user); err != nil {
+		return err
+	}
+	return books.Save(&Book{UserID: user.ID, Title: "Guide"})
+})
+```
+
+For raw SQL writes inside the transaction, call `tx.Touch("table_name")` for every modified table so Thing can do table-level cache invalidation after commit:
+
+```go
+err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
+	if _, err := tx.Exec("DELETE FROM thread_labels WHERE thread_id = ?", threadID); err != nil {
+		return err
+	}
+	tx.Touch("thread_labels")
+	return nil
+})
+```
+
+Nested `Transaction` calls are not supported. Reads inside a transaction bypass caches and use the transaction executor for uncommitted visibility.
+
+## Testing Cache Behavior
+
+Use `github.com/burugo/thing/thingtest` for cache test doubles:
+
+- `thingtest.NewNoOpCache()` disables caching intentionally: reads always return `common.ErrNotFound`, writes are no-ops, and locks are always acquired.
+- `thingtest.NewMockCache()` stores values in memory and exposes counters via `Counters` / `CounterSnapshot()` plus `Reset()` / `ResetCounters()` for assertions.
+
+Prefer the built-in local cache for integration tests when you want production-like cache coverage; use `thingtest.MockCache` when tests need deterministic cache assertions.
+
 ## Queries
 
 Thing queries return `*CachedResult[T]`. Execution is delayed until `Fetch`, `First`, `All`, or `Count`.
@@ -285,6 +331,8 @@ threadsPage, err := threads.
 ```
 
 Both queries remain model queries that Thing can understand, so they can reuse list cache, count cache, and model cache.
+
+If Thing cannot replay a WHERE clause for cache invalidation, it logs a one-time WARN for that table and WHERE shape and falls back to coarse table-level behavior. Prefer simple predicates joined by `AND` (`=`, `!=`, comparisons, `LIKE`, `IN`) and `id IN (?)`; avoid function calls, subqueries, and complex SQL in cached model queries.
 
 ### Prefer Thing Reads Over SELECT *
 

@@ -163,6 +163,52 @@ err = users.DeleteMany(batch)
 
 `SaveMany` 和 `DeleteMany` 保持普通 Thing 写入的生命周期行为，但会把数据库写入合并到一个事务里。模型缓存和 query cache 只会在事务提交后更新或失效。
 
+## 事务
+
+跨模型写入请使用 `thing.Transaction`。通过 `thing.UseTx` 创建的模型入口会绑定到同一个事务；它们产生的缓存更新与失效只会在提交成功后执行。回调返回 error 或 panic 时会回滚，且不会触碰缓存。
+
+```go
+err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
+	users, err := thing.UseTx[*User](tx)
+	if err != nil {
+		return err
+	}
+	books, err := thing.UseTx[*Book](tx)
+	if err != nil {
+		return err
+	}
+
+	user := &User{Name: "Alice"}
+	if err := users.Save(user); err != nil {
+		return err
+	}
+	return books.Save(&Book{UserID: user.ID, Title: "Guide"})
+})
+```
+
+事务内如果使用 raw SQL 写入，必须对每张被修改的表调用 `tx.Touch("table_name")`，这样 Thing 才能在提交后做表级缓存失效：
+
+```go
+err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
+	if _, err := tx.Exec("DELETE FROM thread_labels WHERE thread_id = ?", threadID); err != nil {
+		return err
+	}
+	tx.Touch("thread_labels")
+	return nil
+})
+```
+
+V1 不支持嵌套 `Transaction`。事务内读取会绕过缓存并使用事务 executor，以保证未提交数据可见。
+
+## 测试缓存行为
+
+测试替身请使用 `github.com/burugo/thing/thingtest`：
+
+- `thingtest.NewNoOpCache()` 用于明确禁用缓存：所有读返回 `common.ErrNotFound`，写入是 no-op，锁总是获取成功。
+- `thingtest.NewMockCache()` 是带真实内存存储和计数器的 mock，可通过 `Counters` / `CounterSnapshot()`、`Reset()` / `ResetCounters()` 做断言。
+
+需要生产级缓存路径覆盖时优先用内置 local cache；需要稳定断言缓存调用时使用 `thingtest.MockCache`。
+
 ## 查询
 
 Thing 的查询返回 `*CachedResult[T]`，延迟到 `Fetch`、`First`、`All`、`Count` 时执行。
@@ -285,6 +331,8 @@ threadsPage, err := threads.
 ```
 
 这样两段查询都仍然是 Thing 能理解的模型查询，能复用各自的列表缓存、计数缓存和模型缓存。
+
+如果 Thing 无法在内存中重演某个 WHERE 子句用于缓存失效，会针对相同表和 WHERE 形状输出一次 WARN，并退化为表级粗失效。推荐使用 `AND` 连接的简单谓词（`=`、`!=`、比较、`LIKE`、`IN`）和 `id IN (?)`；避免在可缓存模型查询里使用函数调用、子查询和复杂 SQL。
 
 ### 少用 SELECT *，多用 Thing 的读取入口
 

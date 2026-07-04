@@ -104,6 +104,38 @@ func TestThing_Query_WithDeleted(t *testing.T) {
 	assert.True(t, deletedFetched[0].Deleted, "Fetched user should have Deleted flag set")
 }
 
+func TestThing_SoftDelete_ReactivationInvalidatesQueryCache(t *testing.T) {
+	th, _, _, cleanup := setupCacheTest[*User](t)
+	defer cleanup()
+
+	user := &User{Name: "Reactivate Cache", Email: "reactivate-cache@example.com"}
+	require.NoError(t, th.Save(user))
+	require.NoError(t, th.SoftDelete(user))
+
+	params := thing.QueryParams{Where: "email = ?", Args: []interface{}{user.Email}}
+	count, err := th.Query(params).Count()
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, count)
+
+	orderedParams := params
+	orderedParams.Order = "id ASC"
+	rows, err := th.Query(orderedParams).Fetch(0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 0)
+
+	user.Deleted = false
+	require.NoError(t, th.Save(user))
+
+	count, err = th.Query(params).Count()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, count, "reactivated row should invalidate stale zero count")
+
+	rows, err = th.Query(orderedParams).Fetch(0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "reactivated row should invalidate stale empty list")
+	assert.Equal(t, user.ID, rows[0].ID)
+}
+
 // Test cache interactions during SoftDelete
 func TestThing_SoftDelete_CacheInteraction(t *testing.T) {
 	th, mockCache, _, cleanup := setupCacheTest[*User](t) // Use cache setup

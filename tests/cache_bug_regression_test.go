@@ -1,6 +1,7 @@
 package thing
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -171,4 +172,54 @@ func TestSaveAndAllWithDefaultLocalCache(t *testing.T) {
 	if len(allAfterDelete) == 1 {
 		assert.Equal(t, item2.ID, allAfterDelete[0].ID)
 	}
+}
+
+type MutableCacheModel struct {
+	thing.BaseModel
+	Name string `db:"name"`
+	Data []byte `db:"data"`
+}
+
+func (m *MutableCacheModel) TableName() string {
+	return "mutable_cache_models"
+}
+
+func setupMutableCacheThing(t *testing.T) *thing.Thing[*MutableCacheModel] {
+	dbAdapter, err := sqlite.NewSQLiteAdapter(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name()))
+	assert.NoError(t, err)
+	_, err = dbAdapter.Exec(
+		context.Background(),
+		`CREATE TABLE mutable_cache_models (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			created_at DATETIME,
+			updated_at DATETIME,
+			deleted BOOLEAN DEFAULT FALSE,
+			name TEXT,
+			data BLOB
+		);`,
+	)
+	assert.NoError(t, err)
+	assert.NoError(t, thing.Configure(dbAdapter, nil))
+	_ = thing.Cache().Delete(context.Background(), "mutable_cache_models:1")
+	mutableThing, err := thing.Use[*MutableCacheModel]()
+	assert.NoError(t, err)
+	return mutableThing
+}
+
+func TestLocalCache_ReturnedModelMutationDoesNotPolluteCachedData(t *testing.T) {
+	mutableThing := setupMutableCacheThing(t)
+
+	created := &MutableCacheModel{Name: "immutable", Data: []byte("original")}
+	assert.NoError(t, mutableThing.Save(created))
+	assert.NotZero(t, created.ID)
+
+	first, err := mutableThing.ByID(created.ID)
+	assert.NoError(t, err)
+	first.Name = "mutated"
+	first.Data[0] = 'X'
+
+	second, err := mutableThing.ByID(created.ID)
+	assert.NoError(t, err)
+	assert.Equal(t, "immutable", second.Name)
+	assert.Equal(t, []byte("original"), second.Data)
 }

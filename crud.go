@@ -175,6 +175,15 @@ func (t *Thing[T]) byIDInternal(ctx context.Context, id int64, dest *T) error {
 	if id <= 0 {
 		return errors.New("invalid ID provided (must be > 0)")
 	}
+	if executor := t.txExecutor(); executor != nil {
+		model := utils.NewPtr[T]()
+		if err := t.getOriginalForSave(ctx, executor, id, model); err != nil {
+			return err
+		}
+		setNewRecordFlagIfBaseModel(model, false)
+		*dest = model
+		return nil
+	}
 
 	// Fetch using the batch function (handles cache logic internally)
 	modelType := reflect.TypeOf((*T)(nil)).Elem()
@@ -216,6 +225,14 @@ type saveMutation[T Model] struct {
 
 // saveInternal handles both creating and updating records.
 func (t *Thing[T]) saveInternal(ctx context.Context, value T) error {
+	if executor := t.txExecutor(); executor != nil {
+		mutation, err := t.saveWithExecutor(ctx, executor, value, true)
+		if err != nil {
+			return err
+		}
+		t.registerTxSave(mutation)
+		return nil
+	}
 	mutation, err := t.saveWithExecutor(ctx, t.db, value, false)
 	if err != nil {
 		return err
@@ -481,6 +498,20 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 	} else {
 		log.Printf("[WARN] deleteInternal: Model value invalid, skipping BeforeDelete hook for %T", value)
 	}
+	if executor := t.txExecutor(); executor != nil {
+		query := t.db.Builder().BuildDeleteSQL(tableName, t.info.PkName)
+		result, err := executor.Exec(ctx, query, id)
+		if err != nil {
+			return fmt.Errorf("database delete failed for %s %d: %w", tableName, id, err)
+		}
+		rowsAffected, _ := result.RowsAffected()
+		if rowsAffected == 0 {
+			log.Printf("DEBUG DB DELETE: Record %s %d not found.", tableName, id)
+			return common.ErrNotFound
+		}
+		t.registerTxDelete(value)
+		return nil
+	}
 
 	// --- DB and Cache Deletion (within a lock) ---
 	cacheKey := generateCacheKey(tableName, id)
@@ -590,6 +621,14 @@ func (t *Thing[T]) SaveMany(values []T) error {
 	if len(values) == 0 {
 		return nil
 	}
+	if t.inTransaction() {
+		for i, value := range values {
+			if err := t.Save(value); err != nil {
+				return fmt.Errorf("SaveMany item %d failed: %w", i, err)
+			}
+		}
+		return nil
+	}
 	if t.db == nil || t.cache == nil {
 		return errors.New("thing not properly initialized with DBAdapter and CacheClient")
 	}
@@ -665,6 +704,16 @@ func (t *Thing[T]) SoftDelete(value T) error {
 	if err != nil {
 		return fmt.Errorf("SoftDelete failed during save operation: %w", err)
 	}
+	if t.inTransaction() {
+		t.txSession.addFinalizer(func(ctx context.Context) error {
+			if errHook := triggerEvent(ctx, EventTypeAfterSoftDelete, value, nil); errHook != nil {
+				log.Printf("WARN: AfterSoftDelete hook failed: %v", errHook)
+				return errHook
+			}
+			return nil
+		})
+		return nil
+	}
 
 	// --- Trigger AfterSoftDelete hook (only if save succeeded) ---
 	if errHook := triggerEvent(t.ctx, EventTypeAfterSoftDelete, value, nil); errHook != nil {
@@ -684,6 +733,14 @@ func (t *Thing[T]) Delete(value T) error {
 // Model and query caches are invalidated only after the transaction commits.
 func (t *Thing[T]) DeleteMany(values []T) error {
 	if len(values) == 0 {
+		return nil
+	}
+	if t.inTransaction() {
+		for i, value := range values {
+			if err := t.Delete(value); err != nil {
+				return fmt.Errorf("DeleteMany item %d failed: %w", i, err)
+			}
+		}
 		return nil
 	}
 	if t.db == nil || t.cache == nil {
@@ -748,6 +805,20 @@ func (t *Thing[T]) DeleteMany(values []T) error {
 
 // ByIDs retrieves multiple records by their primary keys and optionally preloads relations.
 func (t *Thing[T]) ByIDs(ids []int64, preloads ...string) (map[int64]T, error) {
+	if t.inTransaction() {
+		results := make(map[int64]T, len(ids))
+		for _, id := range ids {
+			model, err := t.ByID(id)
+			if err != nil {
+				if errors.Is(err, common.ErrNotFound) {
+					continue
+				}
+				return nil, err
+			}
+			results[id] = model
+		}
+		return results, nil
+	}
 	modelType := reflect.TypeOf((*T)(nil)).Elem()
 	resultsMapReflect, err := fetchModelsByIDsInternal(t.ctx, t.cache, t.db, t.info, modelType, ids)
 	if err != nil {

@@ -25,10 +25,11 @@ type Model interface {
 // Thing is the central access point for ORM operations, analogous to gorm.DB.
 // It holds database/cache clients and the context for operations.
 type Thing[T Model] struct {
-	db    DBAdapter
-	cache CacheClient
-	ctx   context.Context
-	info  *schema.ModelInfo // Pre-computed metadata for type T
+	db        DBAdapter
+	cache     CacheClient
+	ctx       context.Context
+	info      *schema.ModelInfo // Pre-computed metadata for type T
+	txSession *TxSession
 }
 
 // --- SQLBuilder Factory ---

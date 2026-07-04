@@ -187,6 +187,8 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 	}
 	changedColumns := changedModelColumns(info, model, originalModel)
 	kiFieldChanged := keepItemFieldChanged(model, changedColumns)
+	softDeleteFieldChanged := changedColumns["deleted"]
+	visibilityChanged := kiFieldChanged || softDeleteFieldChanged
 
 	// Collect all field values for this model
 	fieldValues := make(map[string]interface{})
@@ -207,7 +209,7 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 		v := modelVal.FieldByIndex(f.Index)
 		fieldValues[f.DBColumn] = v.Interface()
 	}
-	candidateColumns := cacheCandidateColumns(fieldValues, changedColumns, isCreate, isDelete, !model.KeepItem() || kiFieldChanged)
+	candidateColumns := cacheCandidateColumns(fieldValues, changedColumns, isCreate, isDelete, !model.KeepItem() || visibilityChanged)
 
 	// Gather all invalidation data in a single lock acquisition
 	invCtx := cache.GlobalCacheIndex.GetInvalidationContext(tableName, fieldValues, candidateColumns)
@@ -292,10 +294,10 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 			if isListKey && !isCreate && matchesOriginal && matchesCurrent && orderDependencyChanged(queryDeps, changedColumns) {
 				needsRemove = true
 			}
-			// A change to a declared KeepItem field can flip the row's
+			// A change to deleted or a declared KeepItem field can flip the row's
 			// visibility without changing whether it matches the WHERE clause.
 			// Invalidate so the cache is rebuilt with correct KeepItem filtering.
-			if kiFieldChanged && matchesCurrent {
+			if visibilityChanged && matchesCurrent {
 				needsRemove = true
 			}
 			if needsAdd || needsRemove {
@@ -797,73 +799,37 @@ func (m *localCache) GetModel(ctx context.Context, key string, dest interface{})
 		return common.ErrNotFound
 	}
 
-	// Assuming raw is []byte from Gob encoding
-	b, ok := raw.([]byte)
-	if !ok {
-		m.incrCounter("GetModelError")
-		log.Printf("ERROR: localCache.GetModel: value for key '%s' is not []byte, but %T", key, raw)
-		return fmt.Errorf("localCache: cached value for key '%s' is not []byte (%T)", key, raw)
-	}
-
-	// Unmarshal using Gob (similar to unmarshalFromMockWithGob or redis client)
 	destVal := reflect.ValueOf(dest)
 	if destVal.Kind() != reflect.Ptr || destVal.IsNil() {
 		return fmt.Errorf("localCache.GetModel: dest must be a non-nil pointer, got %T", dest)
 	}
 	destElem := destVal.Elem()
-	// We expect destElem to be a struct for SetModel/GetModel typically.
-	// If it's not, direct Gob decode might work for simple types (e.g. GetCount)
 
-	var dataMap map[string]interface{}
-	buf := bytes.NewBuffer(b)
-	decoder := gob.NewDecoder(buf)
-	if err := decoder.Decode(&dataMap); err != nil {
-		// Fallback: if not a map, try direct decode (e.g. for int64 from GetCount)
-		log.Printf("WARN: localCache.GetModel: failed to decode Gob to map for key '%s', trying direct decode. Error: %v", key, err)
-		buf.Reset()
-		buf.Write(b)
-		decoder = gob.NewDecoder(buf) // New decoder for the reset buffer
-		if directDecodeErr := decoder.Decode(dest); directDecodeErr != nil {
-			log.Printf("ERROR: localCache.GetModel: direct Gob decode also failed for key '%s': %v", key, directDecodeErr)
-			return fmt.Errorf("localCache: Gob Unmarshal error for key '%s' (map decode error: %v, direct decode error: %w)", key, err, directDecodeErr)
+	if marker, ok := raw.(string); ok && marker == common.NoneResult {
+		m.incrCounter("GetModelNoneResult")
+		return common.ErrCacheNoneResult
+	}
+
+	dataMap, mapOK, err := localCacheModelMap(raw)
+	if err != nil {
+		m.incrCounter("GetModelError")
+		return err
+	}
+	if !mapOK {
+		if err := setCachedValue(destVal.Elem(), raw); err != nil {
+			m.incrCounter("GetModelError")
+			return fmt.Errorf("localCache.GetModel: failed to assign direct value for key '%s': %w", key, err)
 		}
-		// Direct decode successful
 		m.incrCounter("GetModelHit")
 		return nil
 	}
 
-	// If decoded to map, populate struct (only if destElem is a struct)
 	if destElem.Kind() == reflect.Struct {
 		for k, v := range dataMap {
 			field := destElem.FieldByName(k)
 			if field.IsValid() && field.CanSet() {
-				valueToSet := reflect.ValueOf(v)
-				switch {
-				case valueToSet.Type().AssignableTo(field.Type()):
-					field.Set(valueToSet)
-				case valueToSet.Type().ConvertibleTo(field.Type()):
-					field.Set(valueToSet.Convert(field.Type()))
-				default:
-					// Simplified numeric conversion, assuming map values are int64/float64 from Gob
-					if (valueToSet.Kind() == reflect.Float64 || valueToSet.Kind() == reflect.Int64) && (field.Kind() >= reflect.Int && field.Kind() <= reflect.Uint64) {
-						var numericVal int64
-						if valueToSet.Kind() == reflect.Float64 {
-							numericVal = int64(valueToSet.Float())
-						} else {
-							numericVal = valueToSet.Int()
-						}
-						switch field.Kind() {
-						case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-							field.SetInt(numericVal)
-						case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-							if numericVal < 0 {
-								log.Printf("WARN: localCache.GetModel: trying to set negative value %d to unsigned field %s", numericVal, k)
-							}
-							field.SetUint(uint64(numericVal))
-						}
-					} else {
-						log.Printf("WARN: localCache.GetModel: Unhandled type mismatch for field %s: map type %T, struct field type %s", k, v, field.Type())
-					}
+				if err := setCachedValue(field, v); err != nil {
+					log.Printf("WARN: localCache.GetModel: Unhandled type mismatch for field %s: map type %T, struct field type %s: %v", k, v, field.Type(), err)
 				}
 			}
 		}
@@ -897,37 +863,28 @@ func (m *localCache) SetModel(ctx context.Context, key string, model interface{}
 		val = val.Elem()
 	}
 
-	var dataToCache []byte
-	// var err error // Removed unused variable
-
 	if val.Kind() == reflect.Struct {
 		dataMap := make(map[string]interface{})
 		for _, fieldName := range fieldsToCache {
 			fieldVal := val.FieldByName(fieldName)
 			if fieldVal.IsValid() && fieldVal.CanInterface() {
-				dataMap[fieldName] = fieldVal.Interface()
+				cloned, err := utils.CloneForCache(fieldVal.Interface())
+				if err != nil {
+					return m.setModelWithGobFallback(ctx, key, model, fieldsToCache, expiration, err)
+				}
+				dataMap[fieldName] = cloned
 			} else {
 				log.Printf("WARN: localCache.SetModel: Field '%s' not found or not exportable in type %s for key '%s'", fieldName, val.Type().Name(), key)
 			}
 		}
-		var buf bytes.Buffer
-		encoder := gob.NewEncoder(&buf)
-		if encErr := encoder.Encode(dataMap); encErr != nil {
-			return fmt.Errorf("localCache: Gob map encode error for key '%s': %w", key, encErr)
-		}
-		dataToCache = buf.Bytes()
+		m.store.Store(key, dataMap)
 	} else {
-		// If it's not a struct, attempt direct Gob encode (e.g., for int64 from SetCount)
-		log.Printf("WARN: localCache.SetModel called with non-struct type %T for key '%s'. Attempting direct Gob encode.", model, key)
-		var buf bytes.Buffer
-		encoder := gob.NewEncoder(&buf)
-		if encErr := encoder.Encode(model); encErr != nil {
-			return fmt.Errorf("localCache: Gob direct encode error for key '%s': %w", key, encErr)
+		cloned, err := utils.CloneForCache(model)
+		if err != nil {
+			return m.setModelWithGobFallback(ctx, key, model, fieldsToCache, expiration, err)
 		}
-		dataToCache = buf.Bytes()
+		m.store.Store(key, cloned)
 	}
-
-	m.store.Store(key, dataToCache)
 
 	// Set expiration if specified
 	if expiration > 0 {
@@ -943,10 +900,114 @@ func (m *localCache) SetModel(ctx context.Context, key string, model interface{}
 	return nil
 }
 
+func (m *localCache) setModelWithGobFallback(ctx context.Context, key string, model interface{}, fieldsToCache []string, expiration time.Duration, cloneErr error) error {
+	log.Printf("WARN: localCache.SetModel: falling back to Gob clone for key '%s': %v", key, cloneErr)
+	val := reflect.ValueOf(model)
+	if val.Kind() == reflect.Ptr {
+		val = val.Elem()
+	}
+	var buf bytes.Buffer
+	encoder := gob.NewEncoder(&buf)
+	if val.Kind() == reflect.Struct {
+		dataMap := make(map[string]interface{})
+		for _, fieldName := range fieldsToCache {
+			fieldVal := val.FieldByName(fieldName)
+			if fieldVal.IsValid() && fieldVal.CanInterface() {
+				dataMap[fieldName] = fieldVal.Interface()
+			}
+		}
+		if err := encoder.Encode(dataMap); err != nil {
+			return fmt.Errorf("localCache: Gob map encode error for key '%s': %w", key, err)
+		}
+	} else if err := encoder.Encode(model); err != nil {
+		return fmt.Errorf("localCache: Gob direct encode error for key '%s': %w", key, err)
+	}
+	m.store.Store(key, buf.Bytes())
+	if expiration > 0 {
+		m.expiryStore.Store(key, time.Now().Add(expiration))
+		m.startCleanupGoroutine()
+	} else {
+		m.expiryStore.Delete(key)
+	}
+	return nil
+}
+
+func localCacheModelMap(raw interface{}) (map[string]interface{}, bool, error) {
+	if dataMap, ok := raw.(map[string]interface{}); ok {
+		return dataMap, true, nil
+	}
+	b, ok := raw.([]byte)
+	if !ok {
+		return nil, false, nil
+	}
+	var dataMap map[string]interface{}
+	buf := bytes.NewBuffer(b)
+	decoder := gob.NewDecoder(buf)
+	if err := decoder.Decode(&dataMap); err != nil {
+		return nil, false, nil
+	}
+	return dataMap, true, nil
+}
+
+func setCachedValue(dest reflect.Value, value interface{}) error {
+	cloned, err := utils.CloneForCache(value)
+	if err != nil {
+		return err
+	}
+	if cloned == nil {
+		return nil
+	}
+	valueToSet := reflect.ValueOf(cloned)
+	switch {
+	case valueToSet.Type().AssignableTo(dest.Type()):
+		dest.Set(valueToSet)
+		return nil
+	case valueToSet.Type().ConvertibleTo(dest.Type()):
+		dest.Set(valueToSet.Convert(dest.Type()))
+		return nil
+	default:
+		if (valueToSet.Kind() == reflect.Float64 || valueToSet.Kind() == reflect.Int64) && (dest.Kind() >= reflect.Int && dest.Kind() <= reflect.Uint64) {
+			var numericVal int64
+			if valueToSet.Kind() == reflect.Float64 {
+				numericVal = int64(valueToSet.Float())
+			} else {
+				numericVal = valueToSet.Int()
+			}
+			switch dest.Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				dest.SetInt(numericVal)
+				return nil
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				if numericVal < 0 {
+					return fmt.Errorf("cannot set negative value %d to unsigned field", numericVal)
+				}
+				dest.SetUint(uint64(numericVal))
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("cached type %T is not assignable to %s", cloned, dest.Type())
+}
+
 func (m *localCache) DeleteModel(ctx context.Context, key string) error {
 	m.incrCounter("DeleteModel")
 	m.store.Delete(key)
 	m.expiryStore.Delete(key) // Also remove expiration
+	return nil
+}
+
+// DeleteByPrefix removes every local cache entry whose key starts with prefix.
+// It is used by table-level invalidation after raw SQL escape hatches.
+func (m *localCache) DeleteByPrefix(ctx context.Context, prefix string) error {
+	m.incrCounter("DeleteByPrefix")
+	m.store.Range(func(key, value interface{}) bool {
+		keyStr, ok := key.(string)
+		if ok && strings.HasPrefix(keyStr, prefix) {
+			m.store.Delete(keyStr)
+			m.expiryStore.Delete(keyStr)
+		}
+		return true
+	})
 	return nil
 }
 

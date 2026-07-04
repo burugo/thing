@@ -59,6 +59,8 @@ type CacheIndex struct {
 	// TableToFullTableCountKeys records all count/count_precise cache keys with empty where clause.
 	TableToFullTableCountKeys map[string]map[string]bool
 
+	unsupportedWhereWarnings map[string]bool
+
 	mu sync.RWMutex // Protects access to all maps
 }
 
@@ -74,6 +76,7 @@ func NewCacheIndex() *CacheIndex {
 		FieldIndex:                make(map[string]map[string]map[string]bool),
 		TableToFullTableListKeys:  make(map[string]map[string]bool),
 		TableToFullTableCountKeys: make(map[string]map[string]bool),
+		unsupportedWhereWarnings:  make(map[string]bool),
 	}
 }
 
@@ -96,8 +99,11 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 	}
 	idx.tableToQueryKeys[tableName][cacheKey] = true
 
-	// Parse and cache the query predicate for efficient CheckQueryMatch later
-	pred, _ := parseQueryPredicate(params)
+	// Parse and cache the query predicate for efficient CheckQueryMatch later.
+	pred, predErr := parseQueryPredicate(params)
+	if predErr != nil {
+		idx.warnUnsupportedWhereLocked(tableName, params.Where, predErr)
+	}
 	idx.keyToPredicate[cacheKey] = pred
 
 	// Parse the WHERE clause once and reuse the result for dependency,
@@ -159,6 +165,18 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 		}
 		idx.FieldIndex[tableName][field][cacheKey] = true
 	}
+}
+
+func (idx *CacheIndex) warnUnsupportedWhereLocked(tableName, where string, err error) {
+	if strings.TrimSpace(where) == "" {
+		return
+	}
+	warningKey := tableName + "\x00" + where
+	if idx.unsupportedWhereWarnings[warningKey] {
+		return
+	}
+	idx.unsupportedWhereWarnings[warningKey] = true
+	log.Warnf("WARN: query cache for table %q cannot replay WHERE %q (%v); cache invalidation will fall back to table-level behavior. Recommended: use simple predicates and id IN (?); see usage-guide Improving Cache Utilization", tableName, where, err)
 }
 
 func (idx *CacheIndex) addDependencyLocked(tableName, field, cacheKey string) {

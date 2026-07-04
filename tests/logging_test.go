@@ -122,6 +122,34 @@ func TestCheckQueryMatchParseFailureHiddenAtWarn(t *testing.T) {
 	require.NotContains(t, buf.String(), "CheckQueryMatch")
 }
 
+func TestUnsupportedWhereLogsOneWarningWhenQueryIsRegistered(t *testing.T) {
+	var buf bytes.Buffer
+	thing.SetLogOutput(&buf)
+	thing.SetLogLevel(thing.LogWarn)
+	t.Cleanup(func() {
+		thing.SetLogger(nil)
+		thing.SetLogLevel(thing.LogDefault)
+	})
+
+	thingUser, _, _, cleanup := setupCacheTest[*User](t)
+	defer cleanup()
+
+	params := thing.QueryParams{
+		Where: "LOWER(name) = ?",
+		Args:  []interface{}{"cache degrade"},
+	}
+	_, err := thingUser.Query(params).Fetch(0, 10)
+	require.NoError(t, err)
+	_, err = thingUser.Query(params).Fetch(0, 10)
+	require.NoError(t, err)
+
+	logs := buf.String()
+	require.Contains(t, logs, "WARN")
+	require.Contains(t, logs, "LOWER(name) = ?")
+	require.Contains(t, logs, "table-level")
+	require.Equal(t, 1, strings.Count(logs, "LOWER(name) = ?"), logs)
+}
+
 func TestCheckQueryMatchParseFailureLogsAtDebugNotError(t *testing.T) {
 	var buf bytes.Buffer
 	thing.SetLogOutput(&buf)
