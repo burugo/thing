@@ -50,6 +50,22 @@ type CachedResult[T Model] struct {
 	hasLoadedAll   bool
 	all            []T
 	Err            error // New: holds error if Query failed to initialize
+
+	// Memoized cache keys for this query's immutable params. Generating a key
+	// hashes the params (NormalizeValue + json.Marshal + FNV), and a single
+	// Fetch/Count triggers several key lookups, so we compute each once per
+	// CachedResult. Cleared whenever params change (see the chainable methods).
+	listKey         string
+	countKey        string
+	preciseCountKey string
+}
+
+// resetKeyCache clears memoized cache keys after a params change so they are
+// regenerated from the new params on next use.
+func (cr *CachedResult[T]) resetKeyCache() {
+	cr.listKey = ""
+	cr.countKey = ""
+	cr.preciseCountKey = ""
 }
 
 // --- Thing Method for Querying ---
@@ -80,19 +96,28 @@ func (t *Thing[T]) All() ([]T, error) {
 // Helper function to generate cache key for count queries.
 // Similar to generateQueryCacheKey but with a different prefix.
 func (cr *CachedResult[T]) generateCountCacheKey() string {
-	return GenerateCacheKey("count", cr.thing.info.TableName, cr.params)
+	if cr.countKey == "" {
+		cr.countKey = GenerateCacheKey("count", cr.thing.info.TableName, cr.params)
+	}
+	return cr.countKey
 }
 
 // Helper function to generate cache key for precise count queries.
 // Precise counts apply KeepItem filtering and therefore use a distinct prefix
 // so they never overwrite the approximate (SQL-only) count cache.
 func (cr *CachedResult[T]) generatePreciseCountCacheKey() string {
-	return GenerateCacheKey("count_precise", cr.thing.info.TableName, cr.params)
+	if cr.preciseCountKey == "" {
+		cr.preciseCountKey = GenerateCacheKey("count_precise", cr.thing.info.TableName, cr.params)
+	}
+	return cr.preciseCountKey
 }
 
 // Helper function to generate cache key for list queries.
 func (cr *CachedResult[T]) generateListCacheKey() string {
-	return GenerateCacheKey("list", cr.thing.info.TableName, cr.params)
+	if cr.listKey == "" {
+		cr.listKey = GenerateCacheKey("list", cr.thing.info.TableName, cr.params)
+	}
+	return cr.listKey
 }
 
 // Count returns the total number of records matching the query.
@@ -290,6 +315,7 @@ func (cr *CachedResult[T]) WithDeleted() *CachedResult[T] {
 	newCr.cachedCount = 0
 	newCr.hasLoadedAll = false
 	newCr.all = nil
+	newCr.resetKeyCache()
 
 	return &newCr
 }
@@ -803,6 +829,7 @@ func (cr *CachedResult[T]) Where(where string, args ...interface{}) *CachedResul
 	newCr.cachedCount = 0
 	newCr.hasLoadedAll = false
 	newCr.all = nil
+	newCr.resetKeyCache()
 	return &newCr
 }
 
@@ -825,6 +852,7 @@ func (cr *CachedResult[T]) Order(order string) *CachedResult[T] {
 	newCr.cachedCount = 0
 	newCr.hasLoadedAll = false
 	newCr.all = nil
+	newCr.resetKeyCache()
 	return &newCr
 }
 
@@ -849,5 +877,6 @@ func (cr *CachedResult[T]) Preload(preloads ...string) *CachedResult[T] {
 	newCr.cachedCount = 0
 	newCr.hasLoadedAll = false
 	newCr.all = nil
+	newCr.resetKeyCache()
 	return &newCr
 }

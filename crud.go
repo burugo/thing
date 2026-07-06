@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -326,7 +327,7 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 
 		// Add UpdatedAt specifically if not already included (it should be unless skipped by tag)
 		updatedAtCol, updatedAtExists := t.info.FieldToColumnMap["UpdatedAt"]
-		if updatedAtExists && !sliceContains(colsToInsert, updatedAtCol) {
+		if updatedAtExists && !slices.Contains(colsToInsert, updatedAtCol) {
 			updatedAtField := modelValue.Elem().FieldByName("UpdatedAt")
 			if updatedAtField.IsValid() {
 				colsToInsert = append(colsToInsert, updatedAtCol)
@@ -617,16 +618,6 @@ func (t *Thing[T]) finalizeDelete(ctx context.Context, value T) error {
 		}
 	}
 	return err
-}
-
-// sliceContains checks if a string slice contains a specific string.
-func sliceContains(slice []string, item string) bool {
-	for _, s := range slice {
-		if s == item {
-			return true
-		}
-	}
-	return false
 }
 
 // ByID fetches a single model by its ID.

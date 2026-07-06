@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -334,7 +335,7 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 			}
 			changed := false
 			if task.needsAdd {
-				if !containsID(initialIDs, id) {
+				if !slices.Contains(initialIDs, id) {
 					changed = true
 				}
 			} else if task.needsRemove {
@@ -385,16 +386,6 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 }
 
 // --- Helper functions for list/count cache ---
-
-// containsID checks if an ID exists in a slice of int64.
-func containsID(ids []int64, id int64) bool {
-	for _, currentID := range ids {
-		if currentID == id {
-			return true
-		}
-	}
-	return false
-}
 
 func changedModelColumns[T Model](info *schema.ModelInfo, model T, originalModel T) map[string]bool {
 	changed := make(map[string]bool)
@@ -532,11 +523,26 @@ func newChannelLock() *channelLock {
 	return &channelLock{ch: make(chan struct{}, 1)}
 }
 
+// cacheCounters holds one atomic.Int64 per operation counter. Using named
+// fields instead of a sync.Map keyed by string turns each increment into a
+// single atomic add — no hashing, interface boxing, or LoadOrStore. The zero
+// value is ready to use, matching localCache's `&localCache{}` construction.
+type cacheCounters struct {
+	get, getMiss, getExpired, getHit                              atomic.Int64
+	set, setNoneResult, delete                                    atomic.Int64
+	getModel, getModelMiss, getModelExpired, getModelNoneResult   atomic.Int64
+	getModelError, getModelHit, setModel                          atomic.Int64
+	deleteModel, deleteByPrefix                                   atomic.Int64
+	getQueryIDs, getQueryIDsMiss, getQueryIDsExpired              atomic.Int64
+	getQueryIDsError, getQueryIDsHit, setQueryIDs, deleteQueryIDs atomic.Int64
+	acquireLock, releaseLock, incr, expire                        atomic.Int64
+}
+
 // localCache implements CacheClient using in-memory sync.Map.
 type localCache struct {
-	store       sync.Map  // map[string]string
-	lockPool    sync.Map  // map[string]*channelLock
-	counters    sync.Map  // map[string]*atomic.Int64
+	store       sync.Map // map[string]string
+	lockPool    sync.Map // map[string]*channelLock
+	counters    cacheCounters
 	expiryStore sync.Map  // map[string]time.Time, stores expiration times
 	cleanupOnce sync.Once // ensures cleanup goroutine starts only once
 	stopCleanup chan struct{}
@@ -545,13 +551,39 @@ type localCache struct {
 // DefaultLocalCache is the default in-memory cache client for Thing ORM.
 var DefaultLocalCache CacheClient = &localCache{}
 
+// typeFieldIndex memoizes, per struct type, the index path of each field name
+// (as reflect.Type.FieldByName would resolve it, including promoted fields from
+// embedded structs like BaseModel). It lets the model cache hot path use the
+// cheap FieldByIndex walk instead of FieldByName's per-call linear scan.
+var typeFieldIndex sync.Map // map[reflect.Type]*sync.Map[string][]int
+
+// fieldIndexByName returns the cached index path for a field name on t,
+// resolving and memoizing it on first use. The second result is false when
+// the field does not exist (also memoized, to avoid repeated failed scans).
+func fieldIndexByName(t reflect.Type, name string) ([]int, bool) {
+	c, _ := typeFieldIndex.LoadOrStore(t, &sync.Map{})
+	fc := c.(*sync.Map)
+	if v, ok := fc.Load(name); ok {
+		idx, _ := v.([]int)
+		return idx, idx != nil
+	}
+	sf, ok := t.FieldByName(name)
+	if !ok {
+		fc.Store(name, []int(nil))
+		return nil, false
+	}
+	idx := append([]int(nil), sf.Index...)
+	fc.Store(name, idx)
+	return idx, true
+}
+
 func (m *localCache) Get(ctx context.Context, key string) (string, error) {
-	m.incrCounter("Get")
+	m.counters.get.Add(1)
 
 	// Check if key exists
 	v, ok := m.store.Load(key)
 	if !ok {
-		m.incrCounter("GetMiss")
+		m.counters.getMiss.Add(1)
 		return "", common.ErrNotFound
 	}
 
@@ -560,28 +592,28 @@ func (m *localCache) Get(ctx context.Context, key string) (string, error) {
 		// Remove expired key
 		m.store.Delete(key)
 		m.expiryStore.Delete(key)
-		m.incrCounter("GetExpired")
+		m.counters.getExpired.Add(1)
 		return "", common.ErrNotFound
 	}
 
 	if s, ok := v.(string); ok {
-		m.incrCounter("GetHit")
+		m.counters.getHit.Add(1)
 		return s, nil
 	}
 
-	m.incrCounter("GetMiss")
+	m.counters.getMiss.Add(1)
 	return "", common.ErrNotFound
 }
 
 func (m *localCache) Set(ctx context.Context, key, value string, expiration time.Duration) error {
-	m.incrCounter("Set")
+	m.counters.set.Add(1)
 	if value == common.NoneResult {
 		if v, ok := m.store.Load(key); ok {
 			if s, ok := v.(string); ok && s == common.NoneResult {
 				return nil
 			}
 		}
-		m.incrCounter("SetNoneResult")
+		m.counters.setNoneResult.Add(1)
 	}
 
 	m.store.Store(key, value)
@@ -601,7 +633,7 @@ func (m *localCache) Set(ctx context.Context, key, value string, expiration time
 }
 
 func (m *localCache) Delete(ctx context.Context, key string) error {
-	m.incrCounter("Delete")
+	m.counters.delete.Add(1)
 	m.store.Delete(key)
 	m.expiryStore.Delete(key) // Also remove expiration
 	return nil
@@ -675,11 +707,11 @@ func (m *localCache) cleanupExpiredKeys() {
 }
 
 func (m *localCache) GetModel(ctx context.Context, key string, dest interface{}) error {
-	m.incrCounter("GetModel")
+	m.counters.getModel.Add(1)
 
 	raw, ok := m.store.Load(key)
 	if !ok {
-		m.incrCounter("GetModelMiss")
+		m.counters.getModelMiss.Add(1)
 		return common.ErrNotFound
 	}
 
@@ -688,7 +720,7 @@ func (m *localCache) GetModel(ctx context.Context, key string, dest interface{})
 		// Remove expired key
 		m.store.Delete(key)
 		m.expiryStore.Delete(key)
-		m.incrCounter("GetModelExpired")
+		m.counters.getModelExpired.Add(1)
 		return common.ErrNotFound
 	}
 
@@ -699,23 +731,28 @@ func (m *localCache) GetModel(ctx context.Context, key string, dest interface{})
 	destElem := destVal.Elem()
 
 	if marker, ok := raw.(string); ok && marker == common.NoneResult {
-		m.incrCounter("GetModelNoneResult")
+		m.counters.getModelNoneResult.Add(1)
 		return common.ErrCacheNoneResult
 	}
 
 	dataMap, mapOK := localCacheModelMap(raw)
 	if !mapOK {
 		if err := setCachedValue(destVal.Elem(), raw); err != nil {
-			m.incrCounter("GetModelError")
+			m.counters.getModelError.Add(1)
 			return fmt.Errorf("localCache.GetModel: failed to assign direct value for key '%s': %w", key, err)
 		}
-		m.incrCounter("GetModelHit")
+		m.counters.getModelHit.Add(1)
 		return nil
 	}
 
 	if destElem.Kind() == reflect.Struct {
+		destType := destElem.Type()
 		for k, v := range dataMap {
-			field := destElem.FieldByName(k)
+			idx, ok := fieldIndexByName(destType, k)
+			if !ok {
+				continue
+			}
+			field := destElem.FieldByIndex(idx)
 			if field.IsValid() && field.CanSet() {
 				if err := setCachedValue(field, v); err != nil {
 					log.Warnf("localCache.GetModel: Unhandled type mismatch for field %s: map type %T, struct field type %s: %v", k, v, field.Type(), err)
@@ -731,7 +768,7 @@ func (m *localCache) GetModel(ctx context.Context, key string, dest interface{})
 		return fmt.Errorf("localCache.GetModel: inconsistent state for key '%s', decoded to map but dest is not struct", key)
 	}
 
-	m.incrCounter("GetModelHit")
+	m.counters.getModelHit.Add(1)
 	return nil
 }
 
@@ -752,7 +789,7 @@ func (m *localCache) MGetModel(ctx context.Context, keys []string, dests []inter
 }
 
 func (m *localCache) SetModel(ctx context.Context, key string, model interface{}, fieldsToCache []string, expiration time.Duration) error {
-	m.incrCounter("SetModel")
+	m.counters.setModel.Add(1)
 
 	val := reflect.ValueOf(model)
 	if val.Kind() == reflect.Pointer {
@@ -760,9 +797,15 @@ func (m *localCache) SetModel(ctx context.Context, key string, model interface{}
 	}
 
 	if val.Kind() == reflect.Struct {
-		dataMap := make(map[string]interface{})
+		valType := val.Type()
+		dataMap := make(map[string]interface{}, len(fieldsToCache))
 		for _, fieldName := range fieldsToCache {
-			fieldVal := val.FieldByName(fieldName)
+			idx, ok := fieldIndexByName(valType, fieldName)
+			if !ok {
+				log.Warnf("localCache.SetModel: Field '%s' not found or not exportable in type %s for key '%s'", fieldName, valType.Name(), key)
+				continue
+			}
+			fieldVal := val.FieldByIndex(idx)
 			if fieldVal.IsValid() && fieldVal.CanInterface() {
 				cloned, err := utils.CloneForCache(fieldVal.Interface())
 				if err != nil {
@@ -770,7 +813,7 @@ func (m *localCache) SetModel(ctx context.Context, key string, model interface{}
 				}
 				dataMap[fieldName] = cloned
 			} else {
-				log.Warnf("localCache.SetModel: Field '%s' not found or not exportable in type %s for key '%s'", fieldName, val.Type().Name(), key)
+				log.Warnf("localCache.SetModel: Field '%s' not found or not exportable in type %s for key '%s'", fieldName, valType.Name(), key)
 			}
 		}
 		m.store.Store(key, dataMap)
@@ -886,7 +929,7 @@ func setCachedValue(dest reflect.Value, value interface{}) error {
 }
 
 func (m *localCache) DeleteModel(ctx context.Context, key string) error {
-	m.incrCounter("DeleteModel")
+	m.counters.deleteModel.Add(1)
 	m.store.Delete(key)
 	m.expiryStore.Delete(key) // Also remove expiration
 	return nil
@@ -895,7 +938,7 @@ func (m *localCache) DeleteModel(ctx context.Context, key string) error {
 // DeleteByPrefix removes every local cache entry whose key starts with prefix.
 // It is used by table-level invalidation after raw SQL escape hatches.
 func (m *localCache) DeleteByPrefix(ctx context.Context, prefix string) error {
-	m.incrCounter("DeleteByPrefix")
+	m.counters.deleteByPrefix.Add(1)
 	m.store.Range(func(key, value interface{}) bool {
 		keyStr, ok := key.(string)
 		if ok && strings.HasPrefix(keyStr, prefix) {
@@ -908,11 +951,11 @@ func (m *localCache) DeleteByPrefix(ctx context.Context, prefix string) error {
 }
 
 func (m *localCache) GetQueryIDs(ctx context.Context, queryKey string) ([]int64, error) {
-	m.incrCounter("GetQueryIDs")
+	m.counters.getQueryIDs.Add(1)
 
 	raw, ok := m.store.Load(queryKey)
 	if !ok {
-		m.incrCounter("GetQueryIDsMiss")
+		m.counters.getQueryIDsMiss.Add(1)
 		return nil, common.ErrNotFound
 	}
 
@@ -921,39 +964,34 @@ func (m *localCache) GetQueryIDs(ctx context.Context, queryKey string) ([]int64,
 		// Remove expired key
 		m.store.Delete(queryKey)
 		m.expiryStore.Delete(queryKey)
-		m.incrCounter("GetQueryIDsExpired")
+		m.counters.getQueryIDsExpired.Add(1)
 		return nil, common.ErrNotFound
 	}
 
-	b, ok := raw.([]byte)
+	ids, ok := raw.([]int64)
 	if !ok {
-		m.incrCounter("GetQueryIDsError")
-		return nil, fmt.Errorf("localCache: cached query IDs for key '%s' is not []byte (%T)", queryKey, raw)
+		m.counters.getQueryIDsError.Add(1)
+		return nil, fmt.Errorf("localCache: cached query IDs for key '%s' is not []int64 (%T)", queryKey, raw)
 	}
-
-	var ids []int64
-	buf := bytes.NewBuffer(b)
-	decoder := gob.NewDecoder(buf)
-	if err := decoder.Decode(&ids); err != nil {
-		return nil, fmt.Errorf("localCache: Gob Unmarshal error for query key '%s': %w", queryKey, err)
-	}
-	m.incrCounter("GetQueryIDsHit")
-	return ids, nil
+	m.counters.getQueryIDsHit.Add(1)
+	// Return a copy so callers can mutate the slice without corrupting the
+	// cached value (the store holds the canonical slice).
+	return slices.Clone(ids), nil
 }
 
 func (m *localCache) SetQueryIDs(ctx context.Context, queryKey string, ids []int64, expiration time.Duration) error {
-	m.incrCounter("SetQueryIDs")
+	m.counters.setQueryIDs.Add(1)
 
-	if ids == nil {
-		ids = []int64{}
+	// Store a private copy so later mutations of the caller's slice cannot
+	// alter the cached value. []int64 has no reference-typed elements, so a
+	// shallow clone is a complete deep copy — no gob round-trip needed.
+	// Normalize nil to a non-nil empty slice so a cached empty result stays
+	// distinguishable from an absent key on read.
+	stored := slices.Clone(ids)
+	if stored == nil {
+		stored = []int64{}
 	}
-	var buf bytes.Buffer
-	encoder := gob.NewEncoder(&buf)
-	if err := encoder.Encode(ids); err != nil {
-		return fmt.Errorf("localCache: Gob Marshal error for query key '%s': %w", queryKey, err)
-	}
-
-	m.store.Store(queryKey, buf.Bytes())
+	m.store.Store(queryKey, stored)
 
 	// Set expiration if specified
 	if expiration > 0 {
@@ -970,7 +1008,7 @@ func (m *localCache) SetQueryIDs(ctx context.Context, queryKey string, ids []int
 }
 
 func (m *localCache) DeleteQueryIDs(ctx context.Context, queryKey string) error {
-	m.incrCounter("DeleteQueryIDs")
+	m.counters.deleteQueryIDs.Add(1)
 	m.store.Delete(queryKey)
 	m.expiryStore.Delete(queryKey) // Also remove expiration
 	return nil
@@ -983,7 +1021,7 @@ func (m *localCache) getLock(key string) *channelLock {
 }
 
 func (m *localCache) AcquireLock(ctx context.Context, lockKey string, expiration time.Duration) (bool, error) {
-	m.incrCounter("AcquireLock")
+	m.counters.acquireLock.Add(1)
 	lock := m.getLock(lockKey)
 
 	// Create a timeout context based on expiration
@@ -1008,7 +1046,7 @@ func (m *localCache) AcquireLock(ctx context.Context, lockKey string, expiration
 }
 
 func (m *localCache) ReleaseLock(ctx context.Context, lockKey string) error {
-	m.incrCounter("ReleaseLock")
+	m.counters.releaseLock.Add(1)
 	lock := m.getLock(lockKey)
 
 	select {
@@ -1026,7 +1064,7 @@ func (m *localCache) ReleaseLock(ctx context.Context, lockKey string) error {
 }
 
 func (m *localCache) Incr(ctx context.Context, key string) (int64, error) {
-	m.incrCounter("Incr")
+	m.counters.incr.Add(1)
 
 	lockKey := "incr:" + key // Incr method uses specific lock prefix
 
@@ -1063,7 +1101,7 @@ func (m *localCache) Incr(ctx context.Context, key string) (int64, error) {
 }
 
 func (m *localCache) Expire(ctx context.Context, key string, expiration time.Duration) error {
-	m.incrCounter("Expire")
+	m.counters.expire.Add(1)
 
 	// Check if the key exists
 	if _, ok := m.store.Load(key); !ok {
@@ -1083,20 +1121,42 @@ func (m *localCache) Expire(ctx context.Context, key string, expiration time.Dur
 	return nil
 }
 
-func (m *localCache) incrCounter(name string) {
-	v, _ := m.counters.LoadOrStore(name, &atomic.Int64{})
-	v.(*atomic.Int64).Add(1)
-}
-
 func (m *localCache) GetCacheStats(ctx context.Context) CacheStats {
+	c := &m.counters
+	// Only non-zero counters are reported, preserving the previous behavior
+	// where a counter appeared in the map only after being incremented.
 	clonedCounters := make(map[string]int)
-	m.counters.Range(func(key, value any) bool {
-		k, ok := key.(string)
-		if !ok {
-			return true
+	add := func(name string, v int64) {
+		if v != 0 {
+			clonedCounters[name] = int(v)
 		}
-		clonedCounters[k] = int(value.(*atomic.Int64).Load())
-		return true
-	})
+	}
+	add("Get", c.get.Load())
+	add("GetMiss", c.getMiss.Load())
+	add("GetExpired", c.getExpired.Load())
+	add("GetHit", c.getHit.Load())
+	add("Set", c.set.Load())
+	add("SetNoneResult", c.setNoneResult.Load())
+	add("Delete", c.delete.Load())
+	add("GetModel", c.getModel.Load())
+	add("GetModelMiss", c.getModelMiss.Load())
+	add("GetModelExpired", c.getModelExpired.Load())
+	add("GetModelNoneResult", c.getModelNoneResult.Load())
+	add("GetModelError", c.getModelError.Load())
+	add("GetModelHit", c.getModelHit.Load())
+	add("SetModel", c.setModel.Load())
+	add("DeleteModel", c.deleteModel.Load())
+	add("DeleteByPrefix", c.deleteByPrefix.Load())
+	add("GetQueryIDs", c.getQueryIDs.Load())
+	add("GetQueryIDsMiss", c.getQueryIDsMiss.Load())
+	add("GetQueryIDsExpired", c.getQueryIDsExpired.Load())
+	add("GetQueryIDsError", c.getQueryIDsError.Load())
+	add("GetQueryIDsHit", c.getQueryIDsHit.Load())
+	add("SetQueryIDs", c.setQueryIDs.Load())
+	add("DeleteQueryIDs", c.deleteQueryIDs.Load())
+	add("AcquireLock", c.acquireLock.Load())
+	add("ReleaseLock", c.releaseLock.Load())
+	add("Incr", c.incr.Load())
+	add("Expire", c.expire.Load())
 	return CacheStats{Counters: clonedCounters}
 }

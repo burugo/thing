@@ -59,9 +59,32 @@ type CacheIndex struct {
 	// fullTableCountKeys records all count/count_precise cache keys with empty where clause.
 	fullTableCountKeys map[string]map[string]bool
 
+	// keyLocations is a reverse index: for each registered cache key it records
+	// exactly which index slots the key was inserted into, so DeregisterQuery can
+	// remove it in O(entries-for-this-key) instead of scanning every table's
+	// value/field maps.
+	keyLocations map[string]*keyLocation
+
 	unsupportedWhereWarnings map[string]bool
 
 	mu sync.RWMutex // Protects access to all maps
+}
+
+// valueIndexEntry identifies one (field, value) slot in valueIndex[table].
+type valueIndexEntry struct {
+	field string
+	value string
+}
+
+// keyLocation records every index slot a single cache key occupies, enabling
+// O(1)-per-key deregistration instead of a full index scan.
+type keyLocation struct {
+	table          string
+	depFields      []string          // fields added to dependencyIndex[table]
+	fieldIdxFields []string          // fields added to fieldIndex[table]
+	valueEntries   []valueIndexEntry // (field,value) slots added to valueIndex[table]
+	fullTableList  bool              // present in fullTableListKeys[table]
+	fullTableCount bool              // present in fullTableCountKeys[table]
 }
 
 // NewCacheIndex creates and initializes a new CacheIndex.
@@ -76,6 +99,7 @@ func NewCacheIndex() *CacheIndex {
 		fieldIndex:               make(map[string]map[string]map[string]bool),
 		fullTableListKeys:        make(map[string]map[string]bool),
 		fullTableCountKeys:       make(map[string]map[string]bool),
+		keyLocations:             make(map[string]*keyLocation),
 		unsupportedWhereWarnings: make(map[string]bool),
 	}
 }
@@ -89,8 +113,30 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 		return // Ignore invalid input
 	}
 
+	// Fast path: the cache key is a hash of (prefix, version, table, params),
+	// so an already-registered key carries identical params and index entries.
+	// Re-registering would re-parse the WHERE clause and rebuild every index
+	// under the write lock for no benefit. A read-lock existence check lets
+	// hot queries that re-cache the same key skip all of that.
+	idx.mu.RLock()
+	_, alreadyRegistered := idx.keyToParams[cacheKey]
+	idx.mu.RUnlock()
+	if alreadyRegistered {
+		return
+	}
+
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+
+	// Another goroutine may have registered this key between the RUnlock above
+	// and acquiring the write lock; re-check to keep the work idempotent.
+	if _, ok := idx.keyToParams[cacheKey]; ok {
+		return
+	}
+
+	// Track every slot this key occupies so DeregisterQuery can undo them
+	// without scanning the whole index.
+	loc := &keyLocation{table: tableName}
 
 	// Register key -> params mapping
 	idx.keyToParams[cacheKey] = params
@@ -113,13 +159,19 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 	deps := buildQueryDependencies(whereFields, uncertainWhere, params.Order, strings.HasPrefix(cacheKey, "list:"))
 	idx.keyToDependencies[cacheKey] = deps
 	for field := range deps.WhereFields {
-		idx.addDependencyLocked(tableName, field, cacheKey)
+		if idx.addDependencyLocked(tableName, field, cacheKey) {
+			loc.depFields = append(loc.depFields, field)
+		}
 	}
 	for field := range deps.OrderFields {
-		idx.addDependencyLocked(tableName, field, cacheKey)
+		if idx.addDependencyLocked(tableName, field, cacheKey) {
+			loc.depFields = append(loc.depFields, field)
+		}
 	}
 	if deps.HasUncertainOrder {
-		idx.addDependencyLocked(tableName, uncertainDependencyField, cacheKey)
+		if idx.addDependencyLocked(tableName, uncertainDependencyField, cacheKey) {
+			loc.depFields = append(loc.depFields, uncertainDependencyField)
+		}
 	}
 
 	// --- 新增: 注册全表 list cache key ---
@@ -128,6 +180,7 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 			idx.fullTableListKeys[tableName] = make(map[string]bool)
 		}
 		idx.fullTableListKeys[tableName][cacheKey] = true
+		loc.fullTableList = true
 	}
 
 	// --- 新增: 注册全表 count cache key ---
@@ -136,6 +189,7 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 			idx.fullTableCountKeys[tableName] = make(map[string]bool)
 		}
 		idx.fullTableCountKeys[tableName][cacheKey] = true
+		loc.fullTableCount = true
 	}
 
 	// --- 新增: 注册值级索引 ---
@@ -152,6 +206,7 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 				idx.valueIndex[tableName][field][valStr] = make(map[string]bool)
 			}
 			idx.valueIndex[tableName][field][valStr][cacheKey] = true
+			loc.valueEntries = append(loc.valueEntries, valueIndexEntry{field: field, value: valStr})
 		}
 	}
 
@@ -164,7 +219,10 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 			idx.fieldIndex[tableName][field] = make(map[string]bool)
 		}
 		idx.fieldIndex[tableName][field][cacheKey] = true
+		loc.fieldIdxFields = append(loc.fieldIdxFields, field)
 	}
+
+	idx.keyLocations[cacheKey] = loc
 }
 
 func (idx *CacheIndex) warnUnsupportedWhereLocked(tableName, where string, err error) {
@@ -179,9 +237,12 @@ func (idx *CacheIndex) warnUnsupportedWhereLocked(tableName, where string, err e
 	log.Warnf("query cache for table %q cannot replay WHERE %q (%v); cache invalidation will fall back to table-level behavior. Recommended: use simple predicates and id IN (?); see usage-guide Improving Cache Utilization", tableName, where, err)
 }
 
-func (idx *CacheIndex) addDependencyLocked(tableName, field, cacheKey string) {
+// addDependencyLocked inserts (tableName, field, cacheKey) into dependencyIndex.
+// It returns true when the field was non-empty and therefore actually indexed,
+// so the caller can record the slot for later deregistration.
+func (idx *CacheIndex) addDependencyLocked(tableName, field, cacheKey string) bool {
 	if field == "" {
-		return
+		return false
 	}
 	if _, ok := idx.dependencyIndex[tableName]; !ok {
 		idx.dependencyIndex[tableName] = make(map[string]map[string]bool)
@@ -190,6 +251,7 @@ func (idx *CacheIndex) addDependencyLocked(tableName, field, cacheKey string) {
 		idx.dependencyIndex[tableName][field] = make(map[string]bool)
 	}
 	idx.dependencyIndex[tableName][field][cacheKey] = true
+	return true
 }
 
 func buildQueryDependencies(whereFields []string, uncertainWhere bool, order string, isListKey bool) QueryDependencies {
@@ -486,29 +548,36 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	// Remove from keyToParams
+	// Remove the key-keyed maps (already O(1) each).
 	delete(idx.keyToParams, cacheKey)
-
-	// Remove from keyToDependencies
 	delete(idx.keyToDependencies, cacheKey)
-
-	// Remove from keyToPredicate
 	delete(idx.keyToPredicate, cacheKey)
 
-	// Remove from tableToQueryKeys
-	for table, keys := range idx.tableToQueryKeys {
+	loc, ok := idx.keyLocations[cacheKey]
+	if !ok {
+		// No recorded locations: either never registered, or registered before
+		// the reverse index existed. Nothing further to clean up.
+		return
+	}
+	delete(idx.keyLocations, cacheKey)
+	table := loc.table
+
+	// tableToQueryKeys
+	if keys, ok := idx.tableToQueryKeys[table]; ok {
 		delete(keys, cacheKey)
 		if len(keys) == 0 {
 			delete(idx.tableToQueryKeys, table)
 		}
 	}
 
-	// Remove from dependencyIndex
-	for table, fieldMap := range idx.dependencyIndex {
-		for field, keys := range fieldMap {
-			delete(keys, cacheKey)
-			if len(keys) == 0 {
-				delete(fieldMap, field)
+	// dependencyIndex — only the fields this key registered under.
+	if fieldMap, ok := idx.dependencyIndex[table]; ok {
+		for _, field := range loc.depFields {
+			if keys, ok := fieldMap[field]; ok {
+				delete(keys, cacheKey)
+				if len(keys) == 0 {
+					delete(fieldMap, field)
+				}
 			}
 		}
 		if len(fieldMap) == 0 {
@@ -516,17 +585,21 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 		}
 	}
 
-	// Remove from valueIndex
-	for table, fieldMap := range idx.valueIndex {
-		for field, valMap := range fieldMap {
-			for val, keys := range valMap {
+	// valueIndex — only the (field,value) slots this key registered under.
+	if fieldMap, ok := idx.valueIndex[table]; ok {
+		for _, ve := range loc.valueEntries {
+			valMap, ok := fieldMap[ve.field]
+			if !ok {
+				continue
+			}
+			if keys, ok := valMap[ve.value]; ok {
 				delete(keys, cacheKey)
 				if len(keys) == 0 {
-					delete(valMap, val)
+					delete(valMap, ve.value)
 				}
 			}
 			if len(valMap) == 0 {
-				delete(fieldMap, field)
+				delete(fieldMap, ve.field)
 			}
 		}
 		if len(fieldMap) == 0 {
@@ -534,12 +607,14 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 		}
 	}
 
-	// Remove from fieldIndex
-	for table, fieldMap := range idx.fieldIndex {
-		for field, keys := range fieldMap {
-			delete(keys, cacheKey)
-			if len(keys) == 0 {
-				delete(fieldMap, field)
+	// fieldIndex — only the fields this key registered under.
+	if fieldMap, ok := idx.fieldIndex[table]; ok {
+		for _, field := range loc.fieldIdxFields {
+			if keys, ok := fieldMap[field]; ok {
+				delete(keys, cacheKey)
+				if len(keys) == 0 {
+					delete(fieldMap, field)
+				}
 			}
 		}
 		if len(fieldMap) == 0 {
@@ -547,19 +622,23 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 		}
 	}
 
-	// Remove from fullTableListKeys
-	for table, keys := range idx.fullTableListKeys {
-		delete(keys, cacheKey)
-		if len(keys) == 0 {
-			delete(idx.fullTableListKeys, table)
+	// fullTableListKeys
+	if loc.fullTableList {
+		if keys, ok := idx.fullTableListKeys[table]; ok {
+			delete(keys, cacheKey)
+			if len(keys) == 0 {
+				delete(idx.fullTableListKeys, table)
+			}
 		}
 	}
 
-	// Remove from fullTableCountKeys
-	for table, keys := range idx.fullTableCountKeys {
-		delete(keys, cacheKey)
-		if len(keys) == 0 {
-			delete(idx.fullTableCountKeys, table)
+	// fullTableCountKeys
+	if loc.fullTableCount {
+		if keys, ok := idx.fullTableCountKeys[table]; ok {
+			delete(keys, cacheKey)
+			if len(keys) == 0 {
+				delete(idx.fullTableCountKeys, table)
+			}
 		}
 	}
 }
