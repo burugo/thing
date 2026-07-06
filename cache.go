@@ -528,14 +528,15 @@ func newChannelLock() *channelLock {
 // single atomic add — no hashing, interface boxing, or LoadOrStore. The zero
 // value is ready to use, matching localCache's `&localCache{}` construction.
 type cacheCounters struct {
-	get, getMiss, getExpired, getHit                              atomic.Int64
-	set, setNoneResult, delete                                    atomic.Int64
-	getModel, getModelMiss, getModelExpired, getModelNoneResult   atomic.Int64
-	getModelError, getModelHit, setModel                          atomic.Int64
-	deleteModel, deleteByPrefix                                   atomic.Int64
-	getQueryIDs, getQueryIDsMiss, getQueryIDsExpired              atomic.Int64
-	getQueryIDsError, getQueryIDsHit, setQueryIDs, deleteQueryIDs atomic.Int64
-	acquireLock, releaseLock, incr, expire                        atomic.Int64
+	get, getMiss, getExpired, getHit                            atomic.Int64
+	set, setNoneResult, delete                                  atomic.Int64
+	getModel, getModelMiss, getModelExpired, getModelNoneResult atomic.Int64
+	getModelError, getModelHit, setModel                        atomic.Int64
+	deleteModel, deleteByPrefix                                 atomic.Int64
+	getQueryIDs, getQueryIDsMiss, getQueryIDsExpired            atomic.Int64
+	getQueryIDsError, getQueryIDsHit, getQueryIDsNoneResult     atomic.Int64
+	setQueryIDs, deleteQueryIDs                                 atomic.Int64
+	acquireLock, releaseLock, incr, expire                      atomic.Int64
 }
 
 // localCache implements CacheClient using in-memory sync.Map.
@@ -968,6 +969,14 @@ func (m *localCache) GetQueryIDs(ctx context.Context, queryKey string) ([]int64,
 		return nil, common.ErrNotFound
 	}
 
+	// The preload path negatively caches an empty related-ID set by writing
+	// the NoneResult marker via Set (relationships.go). Report it like the
+	// Redis driver and MockCache do, so callers can skip the DB round-trip.
+	if marker, isStr := raw.(string); isStr && marker == common.NoneResult {
+		m.counters.getQueryIDsNoneResult.Add(1)
+		return nil, common.ErrQueryCacheNoneResult
+	}
+
 	ids, ok := raw.([]int64)
 	if !ok {
 		m.counters.getQueryIDsError.Add(1)
@@ -1152,6 +1161,7 @@ func (m *localCache) GetCacheStats(ctx context.Context) CacheStats {
 	add("GetQueryIDsExpired", c.getQueryIDsExpired.Load())
 	add("GetQueryIDsError", c.getQueryIDsError.Load())
 	add("GetQueryIDsHit", c.getQueryIDsHit.Load())
+	add("GetQueryIDsNoneResult", c.getQueryIDsNoneResult.Load())
 	add("SetQueryIDs", c.setQueryIDs.Load())
 	add("DeleteQueryIDs", c.deleteQueryIDs.Load())
 	add("AcquireLock", c.acquireLock.Load())
