@@ -55,7 +55,8 @@ func newCoherencySQLite(t *testing.T) DBAdapter {
 func (a *coherencySQLiteAdapter) DB() *sql.DB         { return a.db }
 func (a *coherencySQLiteAdapter) Builder() SQLBuilder { return a.builder }
 func (a *coherencySQLiteAdapter) DialectName() string { return "sqlite" }
-func (a *coherencySQLiteAdapter) Close() error        { return a.db.Close() }
+func (a *coherencySQLiteAdapter) Close() error { return a.db.Close() }
+
 func (a *coherencySQLiteAdapter) GetCount(ctx context.Context, table, where string, args []interface{}) (int64, error) {
 	q := a.builder.BuildCountSQL(table, where)
 	var c int64
@@ -64,6 +65,7 @@ func (a *coherencySQLiteAdapter) GetCount(ctx context.Context, table, where stri
 	}
 	return c, nil
 }
+
 func (a *coherencySQLiteAdapter) BeginTx(ctx context.Context, opts *sql.TxOptions) (Tx, error) {
 	tx, err := a.db.BeginTx(ctx, opts)
 	if err != nil {
@@ -71,21 +73,27 @@ func (a *coherencySQLiteAdapter) BeginTx(ctx context.Context, opts *sql.TxOption
 	}
 	return &coherencySQLiteTx{tx: tx}, nil
 }
+
 func (a *coherencySQLiteAdapter) Exec(ctx context.Context, q string, args ...interface{}) (sql.Result, error) {
 	return a.db.ExecContext(ctx, q, args...)
 }
+
 func (a *coherencySQLiteAdapter) Get(ctx context.Context, dest interface{}, q string, args ...interface{}) error {
 	return scanOne(a.db.QueryContext(ctx, q, args...))(dest)
 }
+
 func (a *coherencySQLiteAdapter) Select(ctx context.Context, dest interface{}, q string, args ...interface{}) error {
 	return scanMany(a.db.QueryContext(ctx, q, args...))(dest)
 }
+
 func (t *coherencySQLiteTx) Exec(ctx context.Context, q string, args ...interface{}) (sql.Result, error) {
 	return t.tx.ExecContext(ctx, q, args...)
 }
+
 func (t *coherencySQLiteTx) Get(ctx context.Context, dest interface{}, q string, args ...interface{}) error {
 	return scanOne(t.tx.QueryContext(ctx, q, args...))(dest)
 }
+
 func (t *coherencySQLiteTx) Select(ctx context.Context, dest interface{}, q string, args ...interface{}) error {
 	return scanMany(t.tx.QueryContext(ctx, q, args...))(dest)
 }
@@ -468,5 +476,177 @@ func TestCacheCoherency_DeterministicRaces(t *testing.T) {
 		after, err := runs.Query(params).Fetch(0, 10)
 		require.NoError(t, err)
 		assert.Len(t, after, 3, "stale list query backfill must not pin old 1-item list after concurrent inserts")
+	})
+
+	t.Run("stale NoneResult backfill must not hide concurrently inserted row", func(t *testing.T) {
+		_, runs := setupCoherencyEnv(t)
+		const missingID = int64(42)
+
+		r1Read := make(chan struct{})
+		r1Resume := make(chan struct{})
+		var hooked atomic.Bool
+		testHookBeforeBackfillCache = func(ctx context.Context, tableName string) {
+			if tableName == "coherency_runs" && hooked.CompareAndSwap(false, true) {
+				close(r1Read)
+				<-r1Resume
+			}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := runs.ByID(missingID)
+			assert.ErrorIs(t, err, common.ErrNotFound)
+		}()
+
+		<-r1Read
+		// Insert row with exact missingID while R1 is paused before caching NoneResult
+		r := &coherencyRun{LastSeq: 7}
+		r.ID = missingID
+		_, err := runs.db.Exec(context.Background(), `INSERT INTO coherency_runs (id, created_at, updated_at, deleted, last_seq) VALUES (?, ?, ?, ?, ?)`,
+			missingID, time.Now(), time.Now(), false, int64(7))
+		require.NoError(t, err)
+		require.NoError(t, InvalidateTableCaches(context.Background(), "coherency_runs"))
+
+		close(r1Resume)
+		wg.Wait()
+
+		got, err := runs.ByID(missingID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(7), got.LastSeq, "stale NoneResult must not hide inserted row")
+	})
+
+	t.Run("stale count backfill must not pin old count after concurrent insert", func(t *testing.T) {
+		_, runs := setupCoherencyEnv(t)
+		require.NoError(t, runs.Save(&coherencyRun{LastSeq: 1}))
+
+		params := QueryParams{Order: "id ASC"}
+		q1Paused := make(chan struct{})
+		q1Resume := make(chan struct{})
+		var hooked atomic.Bool
+		testHookBeforeQueryCacheSet = func(ctx context.Context, tableName string) {
+			if tableName == "coherency_runs" && hooked.CompareAndSwap(false, true) {
+				close(q1Paused)
+				<-q1Resume
+			}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := runs.Query(params).Count()
+			assert.NoError(t, err)
+		}()
+
+		<-q1Paused
+		require.NoError(t, runs.Save(&coherencyRun{LastSeq: 2}))
+		require.NoError(t, runs.Save(&coherencyRun{LastSeq: 3}))
+		close(q1Resume)
+		wg.Wait()
+
+		cnt, err := runs.Query(params).Count()
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), cnt, "stale count backfill must not pin count at 1")
+	})
+
+	t.Run("ClearCacheByID invalidates epoch so stale reader cannot backfill", func(t *testing.T) {
+		db, runs := setupCoherencyEnv(t)
+		r := &coherencyRun{LastSeq: 10}
+		require.NoError(t, runs.Save(r))
+		require.NoError(t, runs.ClearCacheByID(context.Background(), r.ID))
+
+		r1Read := make(chan struct{})
+		r1Resume := make(chan struct{})
+		var hooked atomic.Bool
+		testHookBeforeBackfillCache = func(ctx context.Context, tableName string) {
+			if tableName == "coherency_runs" && hooked.CompareAndSwap(false, true) {
+				close(r1Read)
+				<-r1Resume
+			}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := runs.ByID(r.ID)
+			assert.NoError(t, err)
+		}()
+
+		<-r1Read
+		_, err := db.Exec(context.Background(), `UPDATE coherency_runs SET last_seq = 99 WHERE id = ?`, r.ID)
+		require.NoError(t, err)
+		require.NoError(t, runs.ClearCacheByID(context.Background(), r.ID))
+
+		close(r1Resume)
+		wg.Wait()
+
+		got, err := runs.ByID(r.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(99), got.LastSeq, "stale reader must not backfill 10 after ClearCacheByID")
+	})
+
+	t.Run("double save in tx racing with concurrent commit must not regress cache", func(t *testing.T) {
+		_, runs := setupCoherencyEnv(t)
+		r := &coherencyRun{LastSeq: 1}
+		require.NoError(t, runs.Save(r))
+
+		t1Committed := make(chan struct{})
+		t1Resume := make(chan struct{})
+		type hookKey struct{}
+		ctx1 := context.WithValue(context.Background(), hookKey{}, true)
+		testHookAfterTxCommit = func(ctx context.Context) {
+			if ctx.Value(hookKey{}) != nil {
+				close(t1Committed)
+				<-t1Resume
+			}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := Transaction(ctx1, func(tx *TxSession) error {
+				txRuns, err := UseTx[*coherencyRun](tx)
+				if err != nil {
+					return err
+				}
+				cur, err := txRuns.ByID(r.ID)
+				if err != nil {
+					return err
+				}
+				cur.LastSeq = 2
+				if err := txRuns.Save(cur); err != nil {
+					return err
+				}
+				cur.LastSeq = 3
+				return txRuns.Save(cur)
+			})
+			assert.NoError(t, err)
+		}()
+
+		<-t1Committed
+		err := Transaction(context.Background(), func(tx *TxSession) error {
+			txRuns, err := UseTx[*coherencyRun](tx)
+			if err != nil {
+				return err
+			}
+			cur, err := txRuns.ByID(r.ID)
+			if err != nil {
+				return err
+			}
+			cur.LastSeq = 4
+			return txRuns.Save(cur)
+		})
+		require.NoError(t, err)
+
+		close(t1Resume)
+		wg.Wait()
+
+		got, err := runs.ByID(r.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(4), got.LastSeq, "double-save late tx finalize must not regress 4 to 3")
 	})
 }

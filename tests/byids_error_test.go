@@ -17,6 +17,7 @@ import (
 	"github.com/burugo/thing/common"
 	"github.com/burugo/thing/drivers/db/sqlite"
 	"github.com/burugo/thing/internal/cache"
+	"github.com/burugo/thing/thingtest"
 )
 
 type faultInjectDB struct {
@@ -403,4 +404,91 @@ func TestByIDsErrorPropagation_RealSQLiteAndLocalCache(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, injectedBelongsTo)
 	})
+
+	t.Run("First, All, CountPrecise, ManyToMany preload, and cache error soft degradation", func(t *testing.T) {
+		db, cleanup := setupFaultTestDB(t)
+		defer cleanup()
+
+		// Add custom KeepItem table + manyToMany tables
+		ctx := context.Background()
+		for _, stmt := range []string{
+			`CREATE TABLE keep_items (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at DATETIME, updated_at DATETIME, deleted BOOLEAN DEFAULT FALSE, name TEXT, active BOOLEAN DEFAULT TRUE);`,
+			`CREATE TABLE students (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at DATETIME, updated_at DATETIME, deleted BOOLEAN DEFAULT FALSE, name TEXT);`,
+			`CREATE TABLE courses (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at DATETIME, updated_at DATETIME, deleted BOOLEAN DEFAULT FALSE, title TEXT);`,
+			`CREATE TABLE student_courses (student_id INTEGER, course_id INTEGER);`,
+		} {
+			_, err := db.DBAdapter.Exec(ctx, stmt)
+			require.NoError(t, err)
+		}
+		t.Cleanup(func() { clearLocalCacheTables(t, "keep_items", "students", "courses") })
+
+		users, err := thing.New[*User](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+		_ = seedFaultUsers(t, db.DBAdapter, 2)
+
+		// First propagates entity batch DB error
+		clearLocalCacheTables(t, "users")
+		cache.ResetGlobalCacheIndex()
+		firstErr := errors.New("first batch outage")
+		db.injectSelectError(2, firstErr)
+		_, err = users.Order("id ASC").First()
+		require.ErrorIs(t, err, firstErr)
+
+		// All propagates entity batch DB error
+		clearLocalCacheTables(t, "users")
+		cache.ResetGlobalCacheIndex()
+		allErr := errors.New("all batch outage")
+		db.injectSelectError(2, allErr)
+		_, err = users.Order("id ASC").All()
+		require.ErrorIs(t, err, allErr)
+
+		// CountPrecise propagates entity batch DB error for custom KeepItem model
+		items, err := thing.New[*keepItemTxModel](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+		require.NoError(t, items.Save(&keepItemTxModel{Name: "ki", Active: true}))
+		clearLocalCacheTables(t, "keep_items")
+		cache.ResetGlobalCacheIndex()
+		cpErr := errors.New("count precise batch outage")
+		db.injectSelectError(2, cpErr)
+		_, err = items.Query(thing.QueryParams{}).CountPrecise()
+		require.ErrorIs(t, err, cpErr)
+
+		// ManyToMany preload propagates DB batch error
+		students, err := thing.New[*Student](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+		courses, err := thing.New[*Course](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+		st := &Student{Name: "S1"}
+		require.NoError(t, students.Save(st))
+		co := &Course{Title: "C1"}
+		require.NoError(t, courses.Save(co))
+		_, err = db.DBAdapter.Exec(ctx, `INSERT INTO student_courses (student_id, course_id) VALUES (?, ?)`, st.ID, co.ID)
+		require.NoError(t, err)
+		clearLocalCacheTables(t, "courses")
+		m2mErr := errors.New("m2m batch outage")
+		db.injectSelectError(1, m2mErr)
+		_, err = students.ByIDs([]int64{st.ID}, "Courses")
+		require.ErrorIs(t, err, m2mErr)
+
+		// Cache MGetModel error degrades softly to DB and still returns rows
+		errCache := &failingMGetCache{MockCache: thingtest.NewMockCache(), mgetErr: errors.New("cache backend down")}
+		usersWithBadCache, err := thing.New[*User](db.DBAdapter, errCache)
+		require.NoError(t, err)
+		got, err := usersWithBadCache.ByIDs([]int64{1, 2})
+		require.NoError(t, err)
+		assert.Len(t, got, 2)
+	})
+}
+
+type failingMGetCache struct {
+	*thingtest.MockCache
+	mgetErr error
+}
+
+func (c *failingMGetCache) MGetModel(ctx context.Context, keys []string, dests []interface{}) []error {
+	errs := make([]error, len(keys))
+	for i := range errs {
+		errs[i] = c.mgetErr
+	}
+	return errs
 }

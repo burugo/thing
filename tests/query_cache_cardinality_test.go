@@ -140,11 +140,13 @@ func TestQueryCacheCardinality_10kCursorsAndHotList(t *testing.T) {
 	require.Len(t, refreshed, 20)
 	assert.Equal(t, newest.ID, refreshed[0].ID, "hot list must refresh immediately after Save")
 
-	// Under automatic high-cardinality admission, list keys for the range cursor template
-	// are bounded (16 direct + 1 hot list = 17, plus any count keys <= 17).
-	assert.LessOrEqual(t, listCount, 20, "high-cardinality cursor list keys must stay bounded")
-	// Immediately after Save invalidates matching keys, they must be deregistered (not leaked).
-	assert.Less(t, len(remainingKeys), len(registeredKeys), "invalidated keys must be deregistered immediately")
+	// Under automatic high-cardinality admission, list and count keys for the range cursor template
+	// are bounded (16 direct + 1 hot list = 17 each).
+	assert.LessOrEqual(t, listCount, 17, "high-cardinality cursor list keys must stay bounded")
+	assert.LessOrEqual(t, countCount, 17, "high-cardinality cursor count keys must stay bounded")
+	// Immediately after Save invalidates all matching keys (id=51 matches all id < 100..115 and hot list),
+	// every invalidated key must be deregistered.
+	assert.Empty(t, remainingKeys, "all invalidated keys must be deregistered immediately")
 }
 
 func TestQueryCacheCardinality_TwoHitAdmissionAndModelCacheReuse(t *testing.T) {
@@ -223,10 +225,12 @@ func TestQueryCacheCardinality_SemanticsAndConcurrency(t *testing.T) {
 	require.NoError(t, items.SoftDelete(first))
 
 	// Exhaust direct limit with inline literal cursor to verify literal normalization
-	for c := 100; c < 120; c++ {
+	for c := 100; c < 140; c++ {
 		_, err := items.Where(fmt.Sprintf("status = 'active' AND id < %d", c)).Order("id DESC").Fetch(0, 5)
 		require.NoError(t, err)
 	}
+	literalKeys := cache.GlobalCacheIndex.GetQueryKeysForTable("cursor_items")
+	assert.LessOrEqual(t, len(literalKeys), 32, "inline literal cursors must normalize into a single bounded template")
 
 	// Uncached cursor still respects soft-delete and WithDeleted and ordering/pagination
 	qBase := items.Where("status = ? AND id < ?", "active", 999).Order("id ASC")
@@ -245,7 +249,7 @@ func TestQueryCacheCardinality_SemanticsAndConcurrency(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(29), cnt)
 
-	// Concurrent cursor queries under -race
+	// Concurrent cursor queries under -race stay bounded
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
@@ -259,4 +263,87 @@ func TestQueryCacheCardinality_SemanticsAndConcurrency(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestQueryCacheCardinality_ActiveCapAndExpiryAndCustomKeepItem(t *testing.T) {
+	t.Run("active registered cap bounds repeated 2-hit admissions at 256 per template", func(t *testing.T) {
+		_, items, cleanup := setupCursorDB(t, thing.DefaultLocalCache, 10)
+		defer cleanup()
+
+		// Visit 270 distinct cursors twice each so all would pass the 2-hit doorkeeper
+		for c := 1000; c < 1270; c++ {
+			_, err := items.Where("status = ? AND id < ?", "active", c).Order("id DESC").Fetch(0, 5)
+			require.NoError(t, err)
+			_, err = items.Where("status = ? AND id < ?", "active", c).Order("id DESC").Fetch(0, 5)
+			require.NoError(t, err)
+		}
+
+		keys := cache.GlobalCacheIndex.GetQueryKeysForTable("cursor_items")
+		var listCount int
+		for _, k := range keys {
+			if len(k) >= 5 && k[:5] == "list:" {
+				listCount++
+			}
+		}
+		assert.LessOrEqual(t, listCount, 256, "per-template active cap must prevent >256 registered list keys")
+	})
+
+	t.Run("expired query cache key is deregistered immediately on read", func(t *testing.T) {
+		db, items, cleanup := setupCursorDB(t, thing.DefaultLocalCache, 5)
+		defer cleanup()
+		require.NoError(t, thing.Configure(db, thing.DefaultLocalCache, 30*time.Millisecond))
+
+		params := thing.QueryParams{Where: "status = ?", Args: []interface{}{"active"}, Order: "id DESC"}
+		res, err := items.Query(params).Fetch(0, 5)
+		require.NoError(t, err)
+		require.Len(t, res, 5)
+		keysBefore := cache.GlobalCacheIndex.GetQueryKeysForTable("cursor_items")
+		require.NotEmpty(t, keysBefore)
+
+		time.Sleep(60 * time.Millisecond)
+		for _, k := range keysBefore {
+			if len(k) >= 5 && k[:5] == "list:" {
+				_, _ = thing.DefaultLocalCache.GetQueryIDs(context.Background(), k)
+			} else {
+				_, _ = thing.DefaultLocalCache.Get(context.Background(), k)
+			}
+		}
+		assert.Empty(t, cache.GlobalCacheIndex.GetQueryKeysForTable("cursor_items"),
+			"expired query cache keys must be deregistered immediately on read")
+	})
+
+	t.Run("custom KeepItem fetchUncached paginates accurately", func(t *testing.T) {
+		db, _, cleanup := setupCursorDB(t, thing.DefaultLocalCache, 0)
+		defer cleanup()
+		_, err := db.DB().Exec(`CREATE TABLE keep_items (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			created_at DATETIME,
+			updated_at DATETIME,
+			deleted BOOLEAN DEFAULT FALSE,
+			name TEXT,
+			active BOOLEAN DEFAULT TRUE
+		);`)
+		require.NoError(t, err)
+		t.Cleanup(func() { clearLocalCacheTables(t, "keep_items") })
+
+		ki, err := thing.New[*keepItemTxModel](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+		batch := make([]*keepItemTxModel, 10)
+		for i := range batch {
+			batch[i] = &keepItemTxModel{Name: fmt.Sprintf("k-%d", i), Active: i%2 == 1}
+		}
+		require.NoError(t, ki.SaveMany(batch))
+
+		// Exhaust range template direct limit (16) so next cursor runs fetchUncached
+		for c := 500; c < 516; c++ {
+			_, err := ki.Where("id < ?", c).Order("id ASC").Fetch(0, 2)
+			require.NoError(t, err)
+		}
+		page, err := ki.Where("id < ?", 999).Order("id ASC").Fetch(0, 4)
+		require.NoError(t, err)
+		require.Len(t, page, 4)
+		for _, it := range page {
+			assert.True(t, it.Active)
+		}
+	})
 }

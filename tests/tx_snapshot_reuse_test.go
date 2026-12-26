@@ -286,4 +286,130 @@ func TestTxSnapshotReuse(t *testing.T) {
 		_, gets, _ := baseDB.counts()
 		assert.Equal(t, 2, gets, "non-sqlite dialect must re-read original from DB")
 	})
+
+	t.Run("diff-ignored persisted column stays populated in tx model cache", func(t *testing.T) {
+		db, cleanup := setupSaveManyBatchDB(t, false)
+		defer cleanup()
+
+		type secretModel struct {
+			thing.BaseModel
+			Name   string `db:"name"`
+			Secret string `db:"secret" diff:"-"`
+		}
+		_, err := db.DB().Exec(`CREATE TABLE secret_models (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			created_at DATETIME,
+			updated_at DATETIME,
+			deleted BOOLEAN DEFAULT FALSE,
+			name TEXT,
+			secret TEXT
+		);`)
+		require.NoError(t, err)
+		t.Cleanup(func() { clearLocalCacheTables(t, "secret_models") })
+
+		secrets, err := thing.New[*secretModel](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+
+		var id int64
+		err = thing.Transaction(context.Background(), func(tx *thing.TxSession) error {
+			txSecrets, err := thing.UseTx[*secretModel](tx)
+			require.NoError(t, err)
+			m := &secretModel{Name: "alpha", Secret: "top-secret"}
+			if err := txSecrets.Save(m); err != nil {
+				return err
+			}
+			id = m.ID
+			return nil
+		})
+		require.NoError(t, err)
+
+		// Read back from model cache (0 DB reads) and assert diff:"-" field was NOT zeroed
+		db.resetAll()
+		cached, err := secrets.ByID(id)
+		require.NoError(t, err)
+		sel, gets, _ := db.counts()
+		assert.Zero(t, sel+gets, "post-commit read should hit model cache")
+		assert.Equal(t, "top-secret", cached.Secret, "diff:- column must not be zeroed in model cache")
+	})
+
+	t.Run("direct ByIDs snapshot reuse, caller slice mutation isolation, and Touch scope", func(t *testing.T) {
+		db, cleanup := setupSaveManyBatchDB(t, false)
+		defer cleanup()
+
+		users, err := thing.New[*User](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+		u := &User{Name: "byids-orig", Email: "byids@example.com"}
+		require.NoError(t, users.Save(u))
+
+		// Direct ByIDs -> mutate -> Save skips getOriginalForSave
+		db.resetAll()
+		err = thing.Transaction(context.Background(), func(tx *thing.TxSession) error {
+			txUsers, err := thing.UseTx[*User](tx)
+			require.NoError(t, err)
+			got, err := txUsers.ByIDs([]int64{u.ID})
+			require.NoError(t, err)
+			got[u.ID].Name = "byids-upd"
+			return txUsers.Save(got[u.ID])
+		})
+		require.NoError(t, err)
+		sel, gets, execs := db.counts()
+		assert.Equal(t, 1, sel)
+		assert.Equal(t, 0, gets, "Save after direct ByIDs must reuse snapshot")
+		assert.Equal(t, 1, execs)
+
+		// Touching an unrelated table must preserve users snapshot
+		db.resetAll()
+		err = thing.Transaction(context.Background(), func(tx *thing.TxSession) error {
+			txUsers, err := thing.UseTx[*User](tx)
+			require.NoError(t, err)
+			cur, err := txUsers.ByID(u.ID)
+			require.NoError(t, err)
+			tx.Touch("other_table")
+			cur.Name = "after-unrelated-touch"
+			return txUsers.Save(cur)
+		})
+		require.NoError(t, err)
+		_, gets, _ = db.counts()
+		assert.Equal(t, 1, gets, "touching unrelated table must not drop users snapshot")
+		var dbName string
+		require.NoError(t, db.DB().QueryRow(`SELECT name FROM users WHERE id = ?`, u.ID).Scan(&dbName))
+		assert.Equal(t, "after-unrelated-touch", dbName)
+
+		// Reference-type field isolation: mutating *Note in-place on the loaded struct
+		// must NOT mutate the stored snapshot, so Save detects the change and updates DB.
+		type noteModel struct {
+			thing.BaseModel
+			Note *string `db:"note"`
+		}
+		_, err = db.DB().Exec(`CREATE TABLE note_models (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			created_at DATETIME,
+			updated_at DATETIME,
+			deleted BOOLEAN DEFAULT FALSE,
+			note TEXT
+		);`)
+		require.NoError(t, err)
+		t.Cleanup(func() { clearLocalCacheTables(t, "note_models") })
+
+		notes, err := thing.New[*noteModel](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+		initNote := "original-note"
+		nm := &noteModel{Note: &initNote}
+		require.NoError(t, notes.Save(nm))
+
+		err = thing.Transaction(context.Background(), func(tx *thing.TxSession) error {
+			txNotes, err := thing.UseTx[*noteModel](tx)
+			require.NoError(t, err)
+			loaded, err := txNotes.ByID(nm.ID)
+			require.NoError(t, err)
+			require.NotNil(t, loaded.Note)
+			*loaded.Note = "mutated-in-place"
+			return txNotes.Save(loaded)
+		})
+		require.NoError(t, err)
+
+		var dbNote string
+		require.NoError(t, db.DB().QueryRow(`SELECT note FROM note_models WHERE id = ?`, nm.ID).Scan(&dbNote))
+		assert.Equal(t, "mutated-in-place", dbNote, "in-place pointer mutation must still be detected as a diff against isolated snapshot")
+	})
 }

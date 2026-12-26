@@ -236,9 +236,7 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 			matches, err := cache.CheckQueryMatchWithPredicate(model, t.info.TableName, t.info.ColumnToFieldMap, toInternalQueryParams(paramsRoot), cachedPred)
 			if err != nil {
 				log.Debugf("query match check failed for deleted model, cache key '%s'; deleting this cache entry: %v", cacheKey, err)
-				if delErr := t.cache.Delete(ctx, cacheKey); delErr != nil && !errors.Is(delErr, common.ErrNotFound) {
-					log.Errorf("failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
-				}
+				t.deleteAndDeregisterQueryKey(ctx, cacheKey, "CheckQueryMatch error")
 				continue
 			}
 			if matches {
@@ -255,9 +253,7 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 			matchesCurrent, err := cache.CheckQueryMatchWithPredicate(model, t.info.TableName, t.info.ColumnToFieldMap, toInternalQueryParams(paramsRoot), cachedPred)
 			if err != nil {
 				log.Debugf("query match check failed for cache key '%s'; deleting this cache entry: %v", cacheKey, err)
-				if delErr := t.cache.Delete(ctx, cacheKey); delErr != nil && !errors.Is(delErr, common.ErrNotFound) {
-					log.Errorf("failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
-				}
+				t.deleteAndDeregisterQueryKey(ctx, cacheKey, "CheckQueryMatch error")
 				continue
 			}
 			matchesOriginal := false
@@ -266,9 +262,7 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 				matchesOriginal, err = cache.CheckQueryMatchWithPredicate(originalModel, t.info.TableName, t.info.ColumnToFieldMap, toInternalQueryParams(paramsRoot), cachedPred)
 				if err != nil {
 					log.Debugf("query match check failed for original model, cache key '%s'; deleting this cache entry: %v", cacheKey, err)
-					if delErr := t.cache.Delete(ctx, cacheKey); delErr != nil && !errors.Is(delErr, common.ErrNotFound) {
-						log.Errorf("failed to delete cache key '%s' after CheckQueryMatch error: %v", cacheKey, delErr)
-					}
+					t.deleteAndDeregisterQueryKey(ctx, cacheKey, "CheckQueryMatch error")
 					continue
 				}
 			}
@@ -379,14 +373,25 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 
 		if writeErr != nil {
 			log.Errorf("Failed cache write for key %s: %v", key, writeErr)
-			deleteErr := t.cache.Delete(ctx, key)
-			if deleteErr != nil {
-				log.Errorf("Failed to delete potentially corrupted cache key %s after write error: %v", key, deleteErr)
-			} else {
-				log.Infof("deleted potentially corrupted cache key %s after write error", key)
-			}
+			t.deleteAndDeregisterQueryKey(ctx, key, "write error")
 		}
 	}
+}
+
+func (t *Thing[T]) deleteAndDeregisterQueryKey(ctx context.Context, key, reason string) {
+	locker := cache.GlobalCacheKeyLocker
+	locker.Lock(key)
+	delErr := t.cache.Delete(ctx, key)
+	if delErr == nil || errors.Is(delErr, common.ErrNotFound) {
+		cache.GlobalCacheIndex.DeregisterQuery(key)
+	} else {
+		log.Errorf("failed to delete cache key '%s' after %s: %v", key, reason, delErr)
+	}
+	locker.Unlock(key)
+}
+
+func isQueryCacheKey(key string) bool {
+	return strings.HasPrefix(key, "list:") || strings.HasPrefix(key, "count:") || strings.HasPrefix(key, "count_precise:")
 }
 
 // --- Helper functions for list/count cache ---
@@ -594,10 +599,7 @@ func (m *localCache) Get(ctx context.Context, key string) (string, error) {
 
 	// Check if key has expired
 	if m.isExpired(key) {
-		// Remove expired key
-		m.store.Delete(key)
-		m.expiryStore.Delete(key)
-		cache.GlobalCacheIndex.DeregisterQuery(key)
+		m.deleteIfExpired(key)
 		m.counters.getExpired.Add(1)
 		return "", common.ErrNotFound
 	}
@@ -698,18 +700,40 @@ func (m *localCache) cleanupExpiredKeys() {
 
 		// Delete expired keys
 		for _, key := range keysToDelete {
-			m.store.Delete(key)
-			m.expiryStore.Delete(key)
+			m.deleteIfExpired(key)
 		}
 
-		// GC stale CacheIndex entries: deregister keys that are no longer in the cache
+		// GC stale CacheIndex entries: deregister keys that are no longer in the cache.
+		// Coordinate with GlobalCacheKeyLocker and re-check absence so a concurrent
+		// reader storing+registering the same key cannot lose its registration.
 		registeredKeys := cache.GlobalCacheIndex.GetAllRegisteredKeys()
+		locker := cache.GlobalCacheKeyLocker
 		for _, key := range registeredKeys {
 			if _, ok := m.store.Load(key); !ok {
-				cache.GlobalCacheIndex.DeregisterQuery(key)
+				locker.Lock(key)
+				if _, stillAbsent := m.store.Load(key); !stillAbsent {
+					cache.GlobalCacheIndex.DeregisterQuery(key)
+				}
+				locker.Unlock(key)
 			}
 		}
 	}
+}
+
+func (m *localCache) deleteIfExpired(key string) {
+	if !isQueryCacheKey(key) {
+		m.store.Delete(key)
+		m.expiryStore.Delete(key)
+		return
+	}
+	locker := cache.GlobalCacheKeyLocker
+	locker.Lock(key)
+	if m.isExpired(key) {
+		m.store.Delete(key)
+		m.expiryStore.Delete(key)
+		cache.GlobalCacheIndex.DeregisterQuery(key)
+	}
+	locker.Unlock(key)
 }
 
 func (m *localCache) GetModel(ctx context.Context, key string, dest interface{}) error {
@@ -967,10 +991,7 @@ func (m *localCache) GetQueryIDs(ctx context.Context, queryKey string) ([]int64,
 
 	// Check if key has expired
 	if m.isExpired(queryKey) {
-		// Remove expired key
-		m.store.Delete(queryKey)
-		m.expiryStore.Delete(queryKey)
-		cache.GlobalCacheIndex.DeregisterQuery(queryKey)
+		m.deleteIfExpired(queryKey)
 		m.counters.getQueryIDsExpired.Add(1)
 		return nil, common.ErrNotFound
 	}

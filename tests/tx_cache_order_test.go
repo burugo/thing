@@ -179,9 +179,13 @@ func TestConcurrentTxAppendBatches_WALImmediateRealLocalCache(t *testing.T) {
 
 	if rawLastSeq != 25 || byID.LastSeq != 25 || byIDs[run.ID].LastSeq != 25 ||
 		len(fetchedRuns) != 1 || fetchedRuns[0].LastSeq != 25 || len(fetchedEvents) != 25 {
-		t.Logf("DIAGNOSTIC: rawLastSeq=%d rawSeqs=%d byID=%d byIDs=%d fetchRuns=%d fetchEvents=%d",
+		fetchedLastSeq := int64(-1)
+		if len(fetchedRuns) > 0 {
+			fetchedLastSeq = fetchedRuns[0].LastSeq
+		}
+		t.Logf("DIAGNOSTIC: rawLastSeq=%d rawSeqs=%d byID=%d byIDs=%d fetchRuns=%d fetchRunSeq=%d fetchEvents=%d",
 			rawLastSeq, len(rawSeqs), byID.LastSeq, byIDs[run.ID].LastSeq,
-			fetchedRuns[0].LastSeq, len(fetchedEvents))
+			len(fetchedRuns), fetchedLastSeq, len(fetchedEvents))
 		_ = runs.ClearCacheByID(ctx, run.ID)
 		cleared, cErr := runs.ByID(run.ID)
 		t.Logf("DIAGNOSTIC after ClearCacheByID: lastSeq=%d err=%v", cleared.LastSeq, cErr)

@@ -156,16 +156,28 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 	}
 	// Cache miss or error — fall through to DB fetch
 
+	snapTableEpoch, snapTableActive := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
 	listCacheKey := cr.generateListCacheKey()
 	if cachedIDs, idsErr := cr.thing.cache.GetQueryIDs(cr.thing.ctx, listCacheKey); idsErr == nil && len(cachedIDs) < cacheListCountLimit {
 		count := int64(len(cachedIDs))
 		cr.cachedCount = count
 		cr.hasLoadedCount = true
-		cacheSetErr := cr.thing.cache.Set(cr.thing.ctx, cacheKey, strconv.FormatInt(count, 10), getGlobalCacheTTL())
-		if cacheSetErr != nil {
-			log.Warnf("failed to cache count from list cache for key %s: %v", cacheKey, cacheSetErr)
+		if testHookBeforeQueryCacheSet != nil {
+			testHookBeforeQueryCacheSet(cr.thing.ctx, cr.thing.info.TableName)
 		}
-		cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, cacheKey, toInternalQueryParams(cr.params))
+		globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
+			if !cache.GlobalQueryAdmission.ShouldAdmit(cr.thing.info.TableName, "count", cacheKey, toInternalQueryParams(cr.params)) {
+				return
+			}
+			locker := cache.GlobalCacheKeyLocker
+			locker.Lock(cacheKey)
+			defer locker.Unlock(cacheKey)
+			cacheSetErr := cr.thing.cache.Set(cr.thing.ctx, cacheKey, strconv.FormatInt(count, 10), getGlobalCacheTTL())
+			if cacheSetErr != nil {
+				log.Warnf("failed to cache count from list cache for key %s: %v", cacheKey, cacheSetErr)
+			}
+			cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, cacheKey, toInternalQueryParams(cr.params))
+		})
 		return count, nil
 	} else if idsErr != nil && !errors.Is(idsErr, common.ErrNotFound) && !errors.Is(idsErr, common.ErrQueryCacheNoneResult) {
 		log.Warnf("cache GetQueryIDs error for list key %s while deriving count: %v", listCacheKey, idsErr)
@@ -174,7 +186,7 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 	// 4. Cache miss or error, query database
 	// Assuming DBAdapter has a GetCount method
 	// Add the soft delete condition implicitly here, *unless* IncludeDeleted is true
-	snapTableEpoch, snapTableActive := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
+	snapTableEpoch, snapTableActive = globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
 	countParams := cr.params
 	if !countParams.IncludeDeleted { // Check the flag
 		if countParams.Where != "" {
@@ -193,6 +205,9 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 	cr.cachedCount = dbCount
 	cr.hasLoadedCount = true
 
+	if testHookBeforeQueryCacheSet != nil {
+		testHookBeforeQueryCacheSet(cr.thing.ctx, cr.thing.info.TableName)
+	}
 	globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
 		if !cache.GlobalQueryAdmission.ShouldAdmit(cr.thing.info.TableName, "count", cacheKey, toInternalQueryParams(cr.params)) {
 			return
@@ -249,18 +264,35 @@ func (cr *CachedResult[T]) CountPrecise() (int64, error) {
 
 	// 2. If the list cache holds the complete (KeepItem-filtered) result set, its
 	//    length is the exact count.
+	snapTableEpoch, snapTableActive := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
 	listCacheKey := cr.generateListCacheKey()
 	if cachedIDs, idsErr := cr.thing.cache.GetQueryIDs(cr.thing.ctx, listCacheKey); idsErr == nil && len(cachedIDs) < cacheListCountLimit {
-		return cr.cachePreciseCount(preciseKey, int64(len(cachedIDs)))
+		count := int64(len(cachedIDs))
+		if testHookBeforeQueryCacheSet != nil {
+			testHookBeforeQueryCacheSet(cr.thing.ctx, cr.thing.info.TableName)
+		}
+		globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
+			if !cache.GlobalQueryAdmission.ShouldAdmit(cr.thing.info.TableName, "count_precise", preciseKey, toInternalQueryParams(cr.params)) {
+				return
+			}
+			locker := cache.GlobalCacheKeyLocker
+			locker.Lock(preciseKey)
+			defer locker.Unlock(preciseKey)
+			_, _ = cr.cachePreciseCount(preciseKey, count)
+		})
+		return count, nil
 	} else if idsErr != nil && !errors.Is(idsErr, common.ErrNotFound) && !errors.Is(idsErr, common.ErrQueryCacheNoneResult) {
 		log.Warnf("cache GetQueryIDs error for list key %s while deriving precise count: %v", listCacheKey, idsErr)
 	}
 
 	// 3. Full scan: page through all matching IDs and count those kept by KeepItem.
-	snapTableEpoch, snapTableActive := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
+	snapTableEpoch, snapTableActive = globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
 	count, err := cr.countByFullScan()
 	if err != nil {
 		return 0, err
+	}
+	if testHookBeforeQueryCacheSet != nil {
+		testHookBeforeQueryCacheSet(cr.thing.ctx, cr.thing.info.TableName)
 	}
 	globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
 		if !cache.GlobalQueryAdmission.ShouldAdmit(cr.thing.info.TableName, "count_precise", preciseKey, toInternalQueryParams(cr.params)) {
@@ -556,21 +588,29 @@ func (cr *CachedResult[T]) invalidateCache() error {
 		return errors.New("invalidateCache: CachedResult not properly initialized")
 	}
 
+	locker := cache.GlobalCacheKeyLocker
+
 	// 1. Invalidate list cache
 	listCacheKey := cr.generateListCacheKey()
-
+	locker.Lock(listCacheKey)
 	deleteErr := cr.thing.cache.Delete(cr.thing.ctx, listCacheKey)
-	if deleteErr != nil && !errors.Is(deleteErr, common.ErrNotFound) {
+	if deleteErr == nil || errors.Is(deleteErr, common.ErrNotFound) {
+		cache.GlobalCacheIndex.DeregisterQuery(listCacheKey)
+	} else {
 		log.Warnf("failed to invalidate list cache for key %s: %v", listCacheKey, deleteErr)
 	}
+	locker.Unlock(listCacheKey)
 
 	// 2. Invalidate count cache
 	countCacheKey := cr.generateCountCacheKey()
-
+	locker.Lock(countCacheKey)
 	deleteErr = cr.thing.cache.Delete(cr.thing.ctx, countCacheKey)
-	if deleteErr != nil && !errors.Is(deleteErr, common.ErrNotFound) {
+	if deleteErr == nil || errors.Is(deleteErr, common.ErrNotFound) {
+		cache.GlobalCacheIndex.DeregisterQuery(countCacheKey)
+	} else {
 		log.Warnf("failed to invalidate count cache for key %s: %v", countCacheKey, deleteErr)
 	}
+	locker.Unlock(countCacheKey)
 
 	// 3. Reset in-memory cache state to trigger reload on next access
 	cr.hasLoadedIDs = false

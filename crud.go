@@ -354,7 +354,7 @@ func (t *Thing[T]) saveInternal(ctx context.Context, value T) error {
 	safeCreate := !hasToken && globalTableCacheGuard.isCleanSingleWriter(t.info.TableName, tableStartEpoch)
 	defer globalTableCacheGuard.endTableWrite(t.info.TableName)
 	globalTableCacheGuard.barrierBeforeInvalidate(t.info.TableName)
-	t.applySaveModelCache(ctx, mutation, startEpoch, hasToken, safeCreate)
+	t.applySaveModelCache(ctx, mutation, cacheKey, startEpoch, hasToken, safeCreate)
 	t.invalidateAndTriggerSaveHooks(ctx, mutation)
 	return nil
 }
@@ -575,7 +575,7 @@ func (t *Thing[T]) getOriginalForSave(ctx context.Context, executor sqlExecutor,
 	return executor.Get(ctx, dest, query, id)
 }
 
-func (t *Thing[T]) applySaveModelCache(ctx context.Context, mutation saveMutation[T], startEpoch uint64, hasToken bool, safeCreate bool) {
+func (t *Thing[T]) applySaveModelCache(ctx context.Context, mutation saveMutation[T], tokenKey string, startEpoch uint64, hasToken bool, safeCreate bool) {
 	if !mutation.applied {
 		return
 	}
@@ -588,6 +588,13 @@ func (t *Thing[T]) applySaveModelCache(ctx context.Context, mutation saveMutatio
 		log.Warnf("saveInternal: Model value invalid, skipping cache update for %T", value)
 	default:
 		cacheKey := generateCacheKey(t.info.TableName, value.GetID())
+		if hasToken && tokenKey != "" && tokenKey != cacheKey {
+			// BeforeSave mutated ID after beginWrite: release the original stripe
+			// and fall back to invalidating the post-save key cleanly.
+			globalModelCacheGuard.abortWrite(tokenKey)
+			hasToken = false
+			safeCreate = false
+		}
 		lockKey := cacheKey + ":lock"
 		globalModelCacheGuard.finalizeWrite(cacheKey, startEpoch, hasToken, safeCreate, func() {
 			errLock := WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
@@ -1038,7 +1045,7 @@ func (t *Thing[T]) SaveMany(values []T) error {
 	for cacheKey, mutation := range modelActions {
 		startEpoch, hasToken := writeTokens[cacheKey]
 		delete(writeTokens, cacheKey)
-		t.applySaveModelCache(t.ctx, mutation, startEpoch, hasToken, false)
+		t.applySaveModelCache(t.ctx, mutation, cacheKey, startEpoch, hasToken, false)
 	}
 	for _, mutation := range mutations {
 		t.invalidateAndTriggerSaveHooks(t.ctx, mutation)

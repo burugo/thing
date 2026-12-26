@@ -97,8 +97,16 @@ func (c *QueryAdmissionController) getOrCreateLocked(tmpl string, isRange bool) 
 		return st
 	}
 	if len(c.templates) >= maxTrackedTemplates && len(c.order) > 0 {
-		oldest := c.order[0]
-		c.order = c.order[1:]
+		// Prefer evicting the oldest inactive template so hot templates stay tracked.
+		evictIdx := 0
+		for i, k := range c.order {
+			if existing, ok := c.templates[k]; ok && existing.activeRegistered == 0 {
+				evictIdx = i
+				break
+			}
+		}
+		oldest := c.order[evictIdx]
+		c.order = append(c.order[:evictIdx], c.order[evictIdx+1:]...)
 		delete(c.templates, oldest)
 	}
 	st := &templateStats{

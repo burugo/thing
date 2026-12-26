@@ -114,18 +114,41 @@ func cloneModelForSnapshot(info *schema.ModelInfo, model interface{}) (interface
 	dstPtr := reflect.New(srcElem.Type())
 	dstElem := dstPtr.Elem()
 
-	copiedPK := false
+	copiedFields := make(map[string]bool, len(info.Fields))
+	// Copy every CompareFields entry (including diff:"-" persisted columns) so
+	// both snapshots and tx post-commit cache values remain complete.
 	for _, f := range info.CompareFields {
-		if f.IgnoreInDiff || len(f.Index) == 0 {
+		if len(f.Index) == 0 {
 			continue
-		}
-		if f.DBColumn == info.PkName {
-			copiedPK = true
 		}
 		srcField := srcElem.FieldByIndex(f.Index)
 		dstField := dstElem.FieldByIndex(f.Index)
 		if !srcField.IsValid() || !dstField.IsValid() || !dstField.CanSet() || !srcField.CanInterface() {
 			return nil, false
+		}
+		clonedVal, err := utils.CloneForCache(srcField.Interface())
+		if err != nil {
+			return nil, false
+		}
+		if clonedVal == nil {
+			dstField.Set(reflect.Zero(dstField.Type()))
+		} else {
+			cv := reflect.ValueOf(clonedVal)
+			if !cv.Type().AssignableTo(dstField.Type()) {
+				return nil, false
+			}
+			dstField.Set(cv)
+		}
+		copiedFields[f.GoName] = true
+	}
+	for _, fieldName := range info.Fields {
+		if copiedFields[fieldName] {
+			continue
+		}
+		srcField := srcElem.FieldByName(fieldName)
+		dstField := dstElem.FieldByName(fieldName)
+		if !srcField.IsValid() || !dstField.IsValid() || !dstField.CanSet() || !srcField.CanInterface() {
+			continue
 		}
 		clonedVal, err := utils.CloneForCache(srcField.Interface())
 		if err != nil {
@@ -140,15 +163,6 @@ func cloneModelForSnapshot(info *schema.ModelInfo, model interface{}) (interface
 			return nil, false
 		}
 		dstField.Set(cv)
-	}
-	if !copiedPK {
-		if pkFieldName, ok := info.ColumnToFieldMap[info.PkName]; ok {
-			srcPK := srcElem.FieldByName(pkFieldName)
-			dstPK := dstElem.FieldByName(pkFieldName)
-			if srcPK.IsValid() && dstPK.IsValid() && dstPK.CanSet() && srcPK.Type().AssignableTo(dstPK.Type()) {
-				dstPK.Set(srcPK)
-			}
-		}
 	}
 	setNewRecordFlagIfBaseModel(dstPtr.Interface(), false)
 	return dstPtr.Interface(), true
@@ -461,7 +475,7 @@ func (t *Thing[T]) registerTxSave(mutation saveMutation[T]) {
 	cacheKey := generateCacheKey(t.info.TableName, mutation.value.GetID())
 	t.txSession.acquireWriteToken(cacheKey)
 	t.txSession.setModelAction(cacheKey, t.info.TableName, func(ctx context.Context, startEpoch uint64, hasToken bool) error {
-		t.applySaveModelCache(ctx, mutation, startEpoch, hasToken, false)
+		t.applySaveModelCache(ctx, mutation, cacheKey, startEpoch, hasToken, false)
 		return nil
 	})
 	t.txSession.addFinalizer(func(ctx context.Context) error {
@@ -507,17 +521,22 @@ func invalidateTableCachesWithCache(ctx context.Context, cacheClient CacheClient
 	if cacheClient == nil {
 		return nil
 	}
+	globalTableCacheGuard.beginTableWrite(tableName)
+	defer globalTableCacheGuard.endTableWrite(tableName)
 	globalTableCacheGuard.barrierBeforeInvalidate(tableName)
 	globalTableCacheGuard.bumpModelInvalidation(tableName)
 	var firstErr error
 	keys := cache.GlobalCacheIndex.GetQueryKeysForTable(tableName)
+	locker := cache.GlobalCacheKeyLocker
 	for _, key := range keys {
-		if err := cacheClient.Delete(ctx, key); err != nil && !errors.Is(err, common.ErrNotFound) {
-			if firstErr == nil {
-				firstErr = err
-			}
+		locker.Lock(key)
+		err := cacheClient.Delete(ctx, key)
+		if err == nil || errors.Is(err, common.ErrNotFound) {
+			cache.GlobalCacheIndex.DeregisterQuery(key)
+		} else if firstErr == nil {
+			firstErr = err
 		}
-		cache.GlobalCacheIndex.DeregisterQuery(key)
+		locker.Unlock(key)
 	}
 	if deleter, ok := cacheClient.(tablePrefixDeleter); ok {
 		if err := deleter.DeleteByPrefix(ctx, tableName+":"); err != nil && firstErr == nil {

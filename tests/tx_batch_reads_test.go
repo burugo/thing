@@ -14,6 +14,7 @@ import (
 	"github.com/burugo/thing"
 	"github.com/burugo/thing/drivers/db/sqlite"
 	"github.com/burugo/thing/internal/cache"
+	"github.com/burugo/thing/thingtest"
 )
 
 type keepItemTxModel struct {
@@ -318,14 +319,53 @@ func TestTxBatchReads_SQLCountsAndSemantics(t *testing.T) {
 			assert.Equal(t, "item-2", page[0].Name)
 			assert.Equal(t, "item-4", page[1].Name)
 
-			// CountPrecise inside tx applies KeepItem and sees uncommitted changes
-			item3 := &keepItemTxModel{Name: "item-6-uncommitted", Active: false}
-			require.NoError(t, txItems.Save(item3))
+			// CountPrecise inside tx applies KeepItem and sees uncommitted ACTIVE insert (3 -> 4)
+			item6 := &keepItemTxModel{Name: "item-6-active", Active: true}
+			require.NoError(t, txItems.Save(item6))
+			item7 := &keepItemTxModel{Name: "item-7-inactive", Active: false}
+			require.NoError(t, txItems.Save(item7))
 			cnt, err := txItems.Query(thing.QueryParams{}).CountPrecise()
 			require.NoError(t, err)
-			assert.Equal(t, int64(3), cnt)
+			assert.Equal(t, int64(4), cnt)
+
+			// IN + Fetch edge cases: empty, duplicate, missing, pagination
+			emptyIN, err := txUsers.Where("id IN (?)", []int64{}).Fetch(0, 10)
+			require.NoError(t, err)
+			assert.Empty(t, emptyIN)
+
+			dupMissingIN, err := txUsers.Where("id IN (?)", []int64{u1.ID, u1.ID, 99999}).Order("id ASC").Fetch(0, 10)
+			require.NoError(t, err)
+			require.Len(t, dupMissingIN, 1)
+			assert.Equal(t, u1.ID, dupMissingIN[0].ID)
 			return nil
 		})
 		require.NoError(t, err)
+
+		// Shared cache bypass counter check + multi-batch KeepItem pagination (>100 rows)
+		mockCache := thingtest.NewMockCache()
+		require.NoError(t, thing.Configure(db, mockCache, time.Minute))
+		manyItems := make([]*keepItemTxModel, 120)
+		for i := range manyItems {
+			manyItems[i] = &keepItemTxModel{Name: fmt.Sprintf("bulk-%d", i), Active: i%3 == 0}
+		}
+		require.NoError(t, items.SaveMany(manyItems))
+		mockCache.ResetCounters()
+
+		err = thing.Transaction(context.Background(), func(tx *thing.TxSession) error {
+			txItems, err := thing.UseTx[*keepItemTxModel](tx)
+			require.NoError(t, err)
+			page, err := txItems.Order("id ASC").Fetch(0, 40)
+			require.NoError(t, err)
+			assert.Len(t, page, 40)
+			for _, it := range page {
+				assert.True(t, it.Active)
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		snap := mockCache.CounterSnapshot()
+		assert.Zero(t, snap["GetModel"], "tx reads must bypass shared model cache")
+		assert.Zero(t, snap["MGetModel"], "tx reads must bypass shared model cache")
+		assert.Zero(t, snap["GetQueryIDs"], "tx reads must bypass shared query cache")
 	})
 }

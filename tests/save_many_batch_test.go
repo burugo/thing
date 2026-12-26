@@ -331,6 +331,59 @@ func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
 			assert.Equal(t, u.Name, dbName, "struct ID %d must match DB row", u.ID)
 		}
 	})
+
+	t.Run("nil element, mysql fallback, chunk boundaries 198/199/200, and multi-chunk hook rollback", func(t *testing.T) {
+		db, cleanup := setupSaveManyBatchDB(t, false)
+		defer cleanup()
+		thingtest.ResetListeners()
+		defer thingtest.ResetListeners()
+
+		users, err := thing.New[*User](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+
+		// nil element fails and rolls back preceding items in the transaction
+		err = users.SaveMany([]*User{{Name: "before-nil", Email: "bn@example.com"}, nil})
+		require.Error(t, err)
+		var count int64
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		assert.Zero(t, count)
+
+		// MySQL dialect falls back to single-row EXECs
+		mysqlDB := &dialectOverrideDB{batchCountingDB: db, dialect: "mysql"}
+		mysqlUsers, err := thing.New[*User](mysqlDB, thing.DefaultLocalCache)
+		require.NoError(t, err)
+		db.resetAll()
+		require.NoError(t, mysqlUsers.SaveMany(makeNewUsers("my", 5)))
+		sel, _, execs := db.counts()
+		assert.Equal(t, 0, sel, "mysql fallback must not use INSERT ... RETURNING")
+		assert.Equal(t, 5, execs, "mysql fallback must execute 5 single-row INSERTs")
+
+		// Explicit chunk boundaries for 5-column User (999 / 5 = 199 rows per INSERT)
+		for _, tc := range []struct {
+			n    int
+			want int
+		}{{198, 1}, {199, 1}, {200, 2}} {
+			db.resetAll()
+			require.NoError(t, users.SaveMany(makeNewUsers(fmt.Sprintf("cb%d", tc.n), tc.n)))
+			sel, _, execs := db.counts()
+			assert.Equal(t, tc.want, sel+execs, "n=%d should issue %d batch INSERTs", tc.n, tc.want)
+		}
+
+		// True multi-chunk hook rollback: chunk 1 (199 rows) inserts into DB before chunk 2 item #205 fails BeforeCreate
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		beforeCount := count
+		hookErr := errors.New("chunk2 hook abort")
+		thing.RegisterListener(thing.EventTypeBeforeCreate, func(ctx context.Context, et thing.EventType, model interface{}, _ interface{}) error {
+			if model.(*User).Name == "mc-205" {
+				return hookErr
+			}
+			return nil
+		})
+		err = users.SaveMany(makeNewUsers("mc", 220))
+		require.ErrorIs(t, err, hookErr)
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		assert.Equal(t, beforeCount, count, "chunk 1 DB inserts must roll back when chunk 2 hook fails")
+	})
 }
 
 func BenchmarkSaveMany_100(b *testing.B) {
