@@ -257,6 +257,8 @@ err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
 
 V1 不支持嵌套 `Transaction`。事务内读取会绕过共享缓存并使用当前事务 executor，以保证未提交数据可见；`ByIDs` 与 `Fetch` 会在事务 executor 上按去重主键分批执行 `IN` 查询（默认每批 `ByIDBatchSize = 100`），避免逐条 `ByID` 的 N+1 开销，`CountPrecise` 在自定义 `KeepItem` 模型下也会基于事务 executor 精确统计。事务内 `ByIDs` 不执行跨全局连接/共享缓存的 `Preload`。
 
+并发缓存一致性边界：在**单进程**内，Thing 通过固定条带的按键 `epoch/active` 保护和表级读回填屏障，防止并发事务提交后迟到写回覆盖较新提交或已删除记录（冲突时退化为失效而非旧值覆盖），并防止读回填覆盖较新模型或列表失效，且不对不同键施加全局写锁。在**多实例部署**（如共享 Redis）下，该保护仅作用于本进程，跨实例并发写回顺序仍需依赖业务串行化、短 TTL 或外部版本控制。
+
 ## 测试缓存行为
 
 测试替身请使用 `github.com/burugo/thing/thingtest`：

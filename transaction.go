@@ -13,6 +13,15 @@ import (
 
 type transactionContextKey struct{}
 
+// testHookAfterTxCommit is an unexported test hook invoked after dbTx.Commit()
+// succeeds and before session.finalize(ctx) runs. Nil in production.
+var testHookAfterTxCommit func(ctx context.Context)
+
+type txModelAction struct {
+	tableName string
+	apply     func(ctx context.Context, startEpoch uint64, hasToken bool) error
+}
+
 // TxSession represents an active Thing-managed transaction. Use UseTx to obtain
 // model handles bound to this session. Raw SQL writes should call Touch so Thing
 // can invalidate affected table caches after commit.
@@ -22,9 +31,13 @@ type TxSession struct {
 	tx    Tx
 	ctx   context.Context
 
-	mu         sync.Mutex
-	finalizers []func(context.Context) error
-	touched    map[string]struct{}
+	mu           sync.Mutex
+	finalizers   []func(context.Context) error
+	touched      map[string]struct{}
+	writeTokens  map[string]uint64
+	tableWrites  map[string]uint64
+	modelActions map[string]txModelAction
+	aborted      bool
 }
 
 // Context returns the context associated with this transaction.
@@ -60,6 +73,73 @@ func (tx *TxSession) Touch(tableNames ...string) {
 			continue
 		}
 		tx.touched[tableName] = struct{}{}
+		tx.ensureTableWriteLocked(tableName)
+	}
+}
+
+func (tx *TxSession) ensureTableWriteLocked(tableName string) {
+	if tableName == "" {
+		return
+	}
+	if tx.tableWrites == nil {
+		tx.tableWrites = make(map[string]uint64)
+	}
+	if _, ok := tx.tableWrites[tableName]; ok {
+		return
+	}
+	tx.tableWrites[tableName] = globalTableCacheGuard.beginTableWrite(tableName)
+}
+
+func (tx *TxSession) ensureTableWrite(tableName string) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	tx.ensureTableWriteLocked(tableName)
+}
+
+func (tx *TxSession) acquireWriteToken(cacheKey string) {
+	if cacheKey == "" {
+		return
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.writeTokens == nil {
+		tx.writeTokens = make(map[string]uint64)
+	}
+	if _, ok := tx.writeTokens[cacheKey]; ok {
+		return
+	}
+	tx.writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(cacheKey)
+}
+
+func (tx *TxSession) setModelAction(cacheKey, tableName string, apply func(ctx context.Context, startEpoch uint64, hasToken bool) error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.modelActions == nil {
+		tx.modelActions = make(map[string]txModelAction)
+	}
+	tx.modelActions[cacheKey] = txModelAction{tableName: tableName, apply: apply}
+}
+
+func (tx *TxSession) abort() {
+	tx.mu.Lock()
+	if tx.aborted {
+		tx.mu.Unlock()
+		return
+	}
+	tx.aborted = true
+	tokens := tx.writeTokens
+	tables := tx.tableWrites
+	tx.writeTokens = nil
+	tx.tableWrites = nil
+	tx.modelActions = nil
+	tx.finalizers = nil
+	tx.mu.Unlock()
+
+	for cacheKey := range tokens {
+		globalModelCacheGuard.abortWrite(cacheKey)
+	}
+	for tableName := range tables {
+		globalTableCacheGuard.abortTableWrite(tableName)
 	}
 }
 
@@ -76,9 +156,44 @@ func (tx *TxSession) finalize(ctx context.Context) error {
 	for tableName := range tx.touched {
 		tables = append(tables, tableName)
 	}
+	tokens := tx.writeTokens
+	tableWrites := tx.tableWrites
+	modelActions := tx.modelActions
+	tx.writeTokens = nil
+	tx.tableWrites = nil
+	tx.modelActions = nil
+	tx.finalizers = nil
 	tx.mu.Unlock()
 
+	// Drain in-flight query cache readers before deleting any query keys.
+	allTables := make(map[string]struct{}, len(tableWrites)+len(tables))
+	for tableName := range tableWrites {
+		allTables[tableName] = struct{}{}
+	}
+	for _, tableName := range tables {
+		allTables[tableName] = struct{}{}
+	}
+	for tableName := range allTables {
+		globalTableCacheGuard.barrierBeforeInvalidate(tableName)
+	}
+
+	defer func() {
+		for cacheKey := range tokens {
+			globalModelCacheGuard.abortWrite(cacheKey)
+		}
+		for tableName := range tableWrites {
+			globalTableCacheGuard.endTableWrite(tableName)
+		}
+	}()
+
 	var firstErr error
+	for cacheKey, action := range modelActions {
+		startEpoch, hasToken := tokens[cacheKey]
+		delete(tokens, cacheKey)
+		if err := action.apply(ctx, startEpoch, hasToken); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	for _, finalize := range finalizers {
 		if err := finalize(ctx); err != nil && firstErr == nil {
 			firstErr = err
@@ -135,6 +250,7 @@ func Transaction(ctx context.Context, fn func(tx *TxSession) error) (err error) 
 		if recovered := recover(); recovered != nil {
 			if !committed {
 				_ = dbTx.Rollback()
+				session.abort()
 			}
 			panic(recovered)
 		}
@@ -142,6 +258,7 @@ func Transaction(ctx context.Context, fn func(tx *TxSession) error) (err error) 
 			if rollbackErr := dbTx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) && err == nil {
 				err = fmt.Errorf("transaction rollback failed: %w", rollbackErr)
 			}
+			session.abort()
 		}
 	}()
 
@@ -152,6 +269,9 @@ func Transaction(ctx context.Context, fn func(tx *TxSession) error) (err error) 
 		return fmt.Errorf("transaction commit failed: %w", err)
 	}
 	committed = true
+	if testHookAfterTxCommit != nil {
+		testHookAfterTxCommit(ctx)
+	}
 	if err = session.finalize(ctx); err != nil {
 		return fmt.Errorf("transaction cache finalization failed: %w", err)
 	}
@@ -189,8 +309,15 @@ func (t *Thing[T]) registerTxSave(mutation saveMutation[T]) {
 	if !t.inTransaction() || !mutation.applied {
 		return
 	}
+	t.txSession.ensureTableWrite(t.info.TableName)
+	cacheKey := generateCacheKey(t.info.TableName, mutation.value.GetID())
+	t.txSession.acquireWriteToken(cacheKey)
+	t.txSession.setModelAction(cacheKey, t.info.TableName, func(ctx context.Context, startEpoch uint64, hasToken bool) error {
+		t.applySaveModelCache(ctx, mutation, startEpoch, hasToken, false)
+		return nil
+	})
 	t.txSession.addFinalizer(func(ctx context.Context) error {
-		t.finalizeSave(ctx, mutation)
+		t.invalidateAndTriggerSaveHooks(ctx, mutation)
 		return nil
 	})
 }
@@ -199,8 +326,15 @@ func (t *Thing[T]) registerTxDelete(value T) {
 	if !t.inTransaction() {
 		return
 	}
+	t.txSession.ensureTableWrite(t.info.TableName)
+	cacheKey := generateCacheKey(t.info.TableName, value.GetID())
+	t.txSession.acquireWriteToken(cacheKey)
+	t.txSession.setModelAction(cacheKey, t.info.TableName, func(ctx context.Context, _ uint64, hasToken bool) error {
+		return t.applyDeleteModelCache(ctx, cacheKey, hasToken)
+	})
 	t.txSession.addFinalizer(func(ctx context.Context) error {
-		return t.finalizeDelete(ctx, value)
+		t.invalidateAndTriggerDeleteHooks(ctx, value)
+		return nil
 	})
 }
 
@@ -225,6 +359,8 @@ func invalidateTableCachesWithCache(ctx context.Context, cacheClient CacheClient
 	if cacheClient == nil {
 		return nil
 	}
+	globalTableCacheGuard.barrierBeforeInvalidate(tableName)
+	globalTableCacheGuard.bumpModelInvalidation(tableName)
 	var firstErr error
 	keys := cache.GlobalCacheIndex.GetQueryKeysForTable(tableName)
 	for _, key := range keys {

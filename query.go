@@ -18,6 +18,9 @@ const (
 	cacheListCountLimit = 200
 )
 
+// Unexported test hook; nil in production.
+var testHookBeforeQueryCacheSet func(ctx context.Context, tableName string)
+
 // QueryParams is the public query parameter type for Thing ORM queries.
 type QueryParams struct {
 	Where          string
@@ -171,6 +174,7 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 	// 4. Cache miss or error, query database
 	// Assuming DBAdapter has a GetCount method
 	// Add the soft delete condition implicitly here, *unless* IncludeDeleted is true
+	snapTableEpoch, snapTableActive := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
 	countParams := cr.params
 	if !countParams.IncludeDeleted { // Check the flag
 		if countParams.Where != "" {
@@ -185,17 +189,17 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 		return 0, fmt.Errorf("database count query failed: %w", dbErr)
 	}
 
-	// 5. Store result in memory and cache
+	// 5. Store result in memory and cache (guarded against concurrent writes)
 	cr.cachedCount = dbCount
 	cr.hasLoadedCount = true
 
-	cacheSetErr := cr.thing.cache.Set(cr.thing.ctx, cacheKey, strconv.FormatInt(dbCount, 10), getGlobalCacheTTL())
-	if cacheSetErr != nil {
-		log.Warnf("failed to cache count for key %s: %v", cacheKey, cacheSetErr)
-	}
-
-	// Register the count key
-	cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, cacheKey, toInternalQueryParams(cr.params))
+	globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
+		cacheSetErr := cr.thing.cache.Set(cr.thing.ctx, cacheKey, strconv.FormatInt(dbCount, 10), getGlobalCacheTTL())
+		if cacheSetErr != nil {
+			log.Warnf("failed to cache count for key %s: %v", cacheKey, cacheSetErr)
+		}
+		cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, cacheKey, toInternalQueryParams(cr.params))
+	})
 
 	return cr.cachedCount, nil
 }
@@ -247,11 +251,15 @@ func (cr *CachedResult[T]) CountPrecise() (int64, error) {
 	}
 
 	// 3. Full scan: page through all matching IDs and count those kept by KeepItem.
+	snapTableEpoch, snapTableActive := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
 	count, err := cr.countByFullScan()
 	if err != nil {
 		return 0, err
 	}
-	return cr.cachePreciseCount(preciseKey, count)
+	globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
+		_, _ = cr.cachePreciseCount(preciseKey, count)
+	})
+	return count, nil
 }
 
 // cachePreciseCount stores the precise count under its dedicated key and
@@ -411,6 +419,7 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 	}
 
 	// 4. Cache Miss: Query Database and filter results
+	snapTableEpoch, snapTableActive := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
 	// 4a. Prepare to collect valid, non-deleted IDs
 	validIDs := make([]int64, 0, cacheListCountLimit)
 	currentOffset := 0
@@ -494,24 +503,29 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 	}
 
 	// 5. Handle filtered DB results and cache appropriately
-	cacheSetErr := cr.thing.cache.SetQueryIDs(cr.thing.ctx, listCacheKey, validIDs, getGlobalCacheTTL())
-	if cacheSetErr != nil {
-		log.Warnf("failed to cache list IDs for key %s: %v", listCacheKey, cacheSetErr)
+	if testHookBeforeQueryCacheSet != nil {
+		testHookBeforeQueryCacheSet(cr.thing.ctx, cr.thing.info.TableName)
 	}
-	// Register the list key
-	cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, listCacheKey, toInternalQueryParams(cr.params))
-
-	// If fetched count < limit, update Count cache as well (handles count=0 correctly)
-	if len(validIDs) < cacheListCountLimit { // Changed to < for clarity
-		countCacheKey := cr.generateCountCacheKey()
-		countStr := strconv.FormatInt(int64(len(validIDs)), 10) // Correctly gets "0" if len is 0
-		countSetErr := cr.thing.cache.Set(cr.thing.ctx, countCacheKey, countStr, getGlobalCacheTTL())
-		if countSetErr != nil {
-			log.Warnf("failed to update count cache (key: %s) after list fetch: %v", countCacheKey, countSetErr)
+	globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
+		cacheSetErr := cr.thing.cache.SetQueryIDs(cr.thing.ctx, listCacheKey, validIDs, getGlobalCacheTTL())
+		if cacheSetErr != nil {
+			log.Warnf("failed to cache list IDs for key %s: %v", listCacheKey, cacheSetErr)
 		}
-		// Register the count key
-		cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, countCacheKey, toInternalQueryParams(cr.params))
-	}
+		// Register the list key
+		cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, listCacheKey, toInternalQueryParams(cr.params))
+
+		// If fetched count < limit, update Count cache as well (handles count=0 correctly)
+		if len(validIDs) < cacheListCountLimit { // Changed to < for clarity
+			countCacheKey := cr.generateCountCacheKey()
+			countStr := strconv.FormatInt(int64(len(validIDs)), 10) // Correctly gets "0" if len is 0
+			countSetErr := cr.thing.cache.Set(cr.thing.ctx, countCacheKey, countStr, getGlobalCacheTTL())
+			if countSetErr != nil {
+				log.Warnf("failed to update count cache (key: %s) after list fetch: %v", countCacheKey, countSetErr)
+			}
+			// Register the count key
+			cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, countCacheKey, toInternalQueryParams(cr.params))
+		}
+	})
 	return validIDs, nil // Return filtered valid IDs (or empty slice)
 }
 

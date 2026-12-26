@@ -24,6 +24,12 @@ const (
 	ByIDBatchSize = 100 // Size of batches for fetching by ID from DB
 )
 
+// Unexported test hooks; nil in production.
+var (
+	testHookBeforeBackfillCache       func(ctx context.Context, tableName string)
+	testHookAfterSaveDBBeforeFinalize func(ctx context.Context, tableName string)
+)
+
 // --- Core Internal CRUD & Fetching Logic ---
 
 func quoteIdentifier(dialect, ident string) string {
@@ -105,6 +111,11 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 	}
 
 	// 3. Fetch missing models from database (in batches if needed)
+	type readSnapshot struct {
+		stripeEpoch   uint64
+		stripeActive  int64
+		tableInvEpoch uint64
+	}
 	missingIDs = deduplicateInt64s(missingIDs)
 	quotedPK := quoteIdentifier(db.DialectName(), modelInfo.PkName)
 	for i := 0; i < len(missingIDs); i += ByIDBatchSize {
@@ -116,6 +127,16 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 		batchIDs := missingIDs[i:end]
 		if len(batchIDs) == 0 {
 			continue
+		}
+
+		// Snapshot coherency epochs BEFORE executing the DB read.
+		var batchSnapshots map[int64]readSnapshot
+		if cache != nil {
+			batchSnapshots = make(map[int64]readSnapshot, len(batchIDs))
+			for _, id := range batchIDs {
+				se, sa, te := globalModelCacheGuard.snapshotRead(modelInfo.TableName, generateCacheKey(modelInfo.TableName, id))
+				batchSnapshots[id] = readSnapshot{stripeEpoch: se, stripeActive: sa, tableInvEpoch: te}
+			}
 		}
 
 		// Keep track of IDs actually found in this batch DB query
@@ -146,6 +167,9 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 			log.Errorf("fetching batch [%d:%d] (%d ids) for %s failed: %v", i, end, len(batchIDs), modelInfo.TableName, err)
 			return nil, fmt.Errorf("fetch %s batch [%d:%d] (%d ids) failed: %w", modelInfo.TableName, i, end, len(batchIDs), err)
 		}
+		if testHookBeforeBackfillCache != nil {
+			testHookBeforeBackfillCache(ctx, modelInfo.TableName)
+		}
 
 		// Add fetched models to result map and cache them
 		for j := 0; j < sliceVal.Len(); j++ {
@@ -166,13 +190,15 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 			setNewRecordFlagIfBaseModel(modelPtr, false)
 			resultMap[id] = reflect.ValueOf(modelPtr) // Store the pointer
 
-			// Cache the model
+			// Cache the model only if no concurrent write or invalidation overlapped our read.
 			if cache != nil {
 				cacheKey := generateCacheKey(modelInfo.TableName, id)
-				// Pass modelInfo.Fields which contains the list of Go field names
-				if errCache := cache.SetModel(ctx, cacheKey, modelPtr, modelInfo.Fields, getGlobalCacheTTL()); errCache != nil {
-					log.Warnf("Failed to cache model %s:%d after batch fetch: %v", modelInfo.TableName, id, errCache)
-				}
+				snap := batchSnapshots[id]
+				globalModelCacheGuard.tryBackfill(modelInfo.TableName, cacheKey, snap.stripeEpoch, snap.stripeActive, snap.tableInvEpoch, func() {
+					if errCache := cache.SetModel(ctx, cacheKey, modelPtr, modelInfo.Fields, getGlobalCacheTTL()); errCache != nil {
+						log.Warnf("Failed to cache model %s:%d after batch fetch: %v", modelInfo.TableName, id, errCache)
+					}
+				})
 			}
 			// Mark this ID as successfully fetched from DB in this batch
 			fetchedIDsInBatch[id] = true
@@ -182,13 +208,14 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 		if cache != nil {
 			for _, batchID := range batchIDs {
 				if !fetchedIDsInBatch[batchID] {
-					// This ID was queried but not returned by DB
 					cacheKey := generateCacheKey(modelInfo.TableName, batchID)
-					log.Debugf("database did not return %s; caching NoneResult", cacheKey)
-					errCacheSet := cache.Set(ctx, cacheKey, common.NoneResult, getGlobalCacheTTL())
-					if errCacheSet != nil {
-						log.Warnf("Failed to set NoneResult in cache for key %s: %v", cacheKey, errCacheSet)
-					}
+					snap := batchSnapshots[batchID]
+					globalModelCacheGuard.tryBackfill(modelInfo.TableName, cacheKey, snap.stripeEpoch, snap.stripeActive, snap.tableInvEpoch, func() {
+						log.Debugf("database did not return %s; caching NoneResult", cacheKey)
+						if errCacheSet := cache.Set(ctx, cacheKey, common.NoneResult, getGlobalCacheTTL()); errCacheSet != nil {
+							log.Warnf("Failed to set NoneResult in cache for key %s: %v", cacheKey, errCacheSet)
+						}
+					})
 				}
 			}
 		}
@@ -264,6 +291,10 @@ type saveMutation[T Model] struct {
 // saveInternal handles both creating and updating records.
 func (t *Thing[T]) saveInternal(ctx context.Context, value T) error {
 	if executor := t.txExecutor(); executor != nil {
+		t.txSession.ensureTableWrite(t.info.TableName)
+		if reflect.ValueOf(value).Kind() == reflect.Pointer && !reflect.ValueOf(value).IsNil() && value.GetID() != 0 {
+			t.txSession.acquireWriteToken(generateCacheKey(t.info.TableName, value.GetID()))
+		}
 		mutation, err := t.saveWithExecutor(ctx, executor, value, true)
 		if err != nil {
 			return err
@@ -271,11 +302,41 @@ func (t *Thing[T]) saveInternal(ctx context.Context, value T) error {
 		t.registerTxSave(mutation)
 		return nil
 	}
+	tableStartEpoch := globalTableCacheGuard.beginTableWrite(t.info.TableName)
+	var (
+		cacheKey   string
+		startEpoch uint64
+		hasToken   bool
+	)
+	rv := reflect.ValueOf(value)
+	if rv.Kind() == reflect.Pointer && !rv.IsNil() && value.GetID() != 0 {
+		cacheKey = generateCacheKey(t.info.TableName, value.GetID())
+		startEpoch = globalModelCacheGuard.beginWrite(cacheKey)
+		hasToken = true
+	}
 	mutation, err := t.saveWithExecutor(ctx, t.db, value, false)
 	if err != nil {
+		if hasToken {
+			globalModelCacheGuard.abortWrite(cacheKey)
+		}
+		globalTableCacheGuard.abortTableWrite(t.info.TableName)
 		return err
 	}
-	t.finalizeSave(ctx, mutation)
+	if !mutation.applied {
+		if hasToken {
+			globalModelCacheGuard.abortWrite(cacheKey)
+		}
+		globalTableCacheGuard.abortTableWrite(t.info.TableName)
+		return nil
+	}
+	if testHookAfterSaveDBBeforeFinalize != nil {
+		testHookAfterSaveDBBeforeFinalize(ctx, t.info.TableName)
+	}
+	safeCreate := !hasToken && globalTableCacheGuard.isCleanSingleWriter(t.info.TableName, tableStartEpoch)
+	defer globalTableCacheGuard.endTableWrite(t.info.TableName)
+	globalTableCacheGuard.barrierBeforeInvalidate(t.info.TableName)
+	t.applySaveModelCache(ctx, mutation, startEpoch, hasToken, safeCreate)
+	t.invalidateAndTriggerSaveHooks(ctx, mutation)
 	return nil
 }
 
@@ -480,40 +541,53 @@ func (t *Thing[T]) getOriginalForSave(ctx context.Context, executor sqlExecutor,
 	return executor.Get(ctx, dest, query, id)
 }
 
-func (t *Thing[T]) finalizeSave(ctx context.Context, mutation saveMutation[T]) {
+func (t *Thing[T]) applySaveModelCache(ctx context.Context, mutation saveMutation[T], startEpoch uint64, hasToken bool, safeCreate bool) {
 	if !mutation.applied {
 		return
 	}
 	value := mutation.value
 	modelValue := reflect.ValueOf(value)
-
-	// --- Update Cache ---
 	switch {
 	case t.cache == nil:
 		log.Debugf("saveInternal: Cache is nil, skipping cache update for %T", value)
 	case !modelValue.IsValid():
 		log.Warnf("saveInternal: Model value invalid, skipping cache update for %T", value)
-	default: // t.cache != nil && modelValue.IsValid()
+	default:
 		cacheKey := generateCacheKey(t.info.TableName, value.GetID())
 		lockKey := cacheKey + ":lock"
-
-		errLock := WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
-			if errCache := t.cache.SetModel(ctx, cacheKey, value, t.info.Fields, getGlobalCacheTTL()); errCache != nil {
-				log.Warnf("Failed to update cache for %s after save: %v", cacheKey, errCache)
+		globalModelCacheGuard.finalizeWrite(cacheKey, startEpoch, hasToken, safeCreate, func() {
+			errLock := WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
+				if errCache := t.cache.SetModel(ctx, cacheKey, value, t.info.Fields, getGlobalCacheTTL()); errCache != nil {
+					log.Warnf("Failed to update cache for %s after save: %v", cacheKey, errCache)
+				}
+				return nil
+			})
+			if errLock != nil {
+				log.Warnf("Failed to acquire lock for cache update %s: %v", lockKey, errLock)
 			}
-			return nil
+		}, func() {
+			errLock := WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
+				if errCache := t.cache.DeleteModel(ctx, cacheKey); errCache != nil && !errors.Is(errCache, common.ErrNotFound) {
+					log.Warnf("Failed to invalidate cache for %s after contended save: %v", cacheKey, errCache)
+				}
+				return nil
+			})
+			if errLock != nil {
+				log.Warnf("Failed to acquire lock for cache invalidation %s: %v", lockKey, errLock)
+			}
 		})
-		if errLock != nil {
-			log.Warnf("Failed to acquire lock for cache update %s: %v", lockKey, errLock)
-		}
+	}
+}
 
-		// Update Query Caches (Incremental)
-		// Pass original even if it's a zero value in CREATE case
-		// Pass value (which is the final state)
+func (t *Thing[T]) invalidateAndTriggerSaveHooks(ctx context.Context, mutation saveMutation[T]) {
+	if !mutation.applied {
+		return
+	}
+	value := mutation.value
+	modelValue := reflect.ValueOf(value)
+	if t.cache != nil && modelValue.IsValid() {
 		t.invalidateAffectedQueryCaches(ctx, value, mutation.original, mutation.isNew, false)
 	}
-
-	// Trigger AfterSave/AfterCreate Hooks
 	if modelValue.IsValid() {
 		if mutation.isNew {
 			if err := triggerEvent(ctx, EventTypeAfterCreate, value, nil); err != nil {
@@ -525,6 +599,38 @@ func (t *Thing[T]) finalizeSave(ctx context.Context, mutation saveMutation[T]) {
 		}
 	} else {
 		log.Warnf("saveInternal: Model value invalid, skipping AfterSave/AfterCreate hooks for %T", value)
+	}
+}
+
+func (t *Thing[T]) applyDeleteModelCache(ctx context.Context, cacheKey string, hasToken bool) error {
+	if t.cache == nil {
+		return nil
+	}
+	lockKey := cacheKey + ":lock"
+	var delErr error
+	globalModelCacheGuard.finalizeDelete(cacheKey, hasToken, func() {
+		delErr = WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
+			if errCache := t.cache.Delete(ctx, cacheKey); errCache != nil && !errors.Is(errCache, common.ErrNotFound) {
+				log.Warnf("Failed to delete cache key %s during delete operation: %v", cacheKey, errCache)
+				return errCache
+			}
+			return nil
+		})
+	})
+	if delErr != nil {
+		log.Warnf("Failed to finalize delete cache state for %s: %v", cacheKey, delErr)
+	}
+	return delErr
+}
+
+func (t *Thing[T]) invalidateAndTriggerDeleteHooks(ctx context.Context, value T) {
+	if t.cache != nil && reflect.ValueOf(value).IsValid() {
+		t.invalidateAffectedQueryCaches(ctx, value, value, false, true)
+	}
+	if reflect.ValueOf(value).IsValid() {
+		if errHook := triggerEvent(ctx, EventTypeAfterDelete, value, nil); errHook != nil {
+			log.Warnf("AfterDelete hook failed: %v", errHook)
+		}
 	}
 }
 
@@ -550,6 +656,8 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 		log.Warnf("deleteInternal: Model value invalid, skipping BeforeDelete hook for %T", value)
 	}
 	if executor := t.txExecutor(); executor != nil {
+		t.txSession.ensureTableWrite(tableName)
+		t.txSession.acquireWriteToken(generateCacheKey(tableName, id))
 		query := t.db.Builder().BuildDeleteSQL(tableName, t.info.PkName)
 		result, err := executor.Exec(ctx, query, id)
 		if err != nil {
@@ -564,49 +672,50 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 		return nil
 	}
 
-	// --- DB and Cache Deletion (within a lock) ---
+	// --- DB and Cache Deletion (within coherency guard + lock) ---
 	cacheKey := generateCacheKey(tableName, id)
 	lockKey := cacheKey + ":lock"
+	globalTableCacheGuard.beginTableWrite(tableName)
+	globalModelCacheGuard.beginWrite(cacheKey)
 
-	err := WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
+	var (
+		deleted       bool
+		deleteExecErr error
+	)
+	deleteExecErr = WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
 		query := t.db.Builder().BuildDeleteSQL(tableName, t.info.PkName)
 		result, err := t.db.Exec(ctx, query, id)
 		if err != nil {
 			return fmt.Errorf("database delete failed for %s %d: %w", tableName, id, err)
 		}
-
 		rowsAffected, _ := result.RowsAffected()
 		if rowsAffected == 0 {
 			log.Debugf("DB DELETE: Record %s %d not found.", tableName, id)
-		}
-
-		if t.cache != nil {
-			if errCache := t.cache.Delete(ctx, cacheKey); errCache != nil && !errors.Is(errCache, common.ErrNotFound) {
-				log.Warnf("Failed to delete cache key %s during delete operation: %v", cacheKey, errCache)
-			}
-		}
-
-		if rowsAffected == 0 {
 			return common.ErrNotFound
 		}
-
-		// Incremental Query Cache Update for Delete
-		if reflect.ValueOf(value).IsValid() { // Ensure value is valid before passing
-			t.invalidateAffectedQueryCaches(ctx, value, value, false, true)
-		} else {
-			log.Warnf("deleteInternal: Model value invalid, skipping query cache invalidation for %s ID %d", tableName, id)
-		}
+		deleted = true
 		return nil
 	})
-	if err != nil {
-		if errors.Is(err, common.ErrNotFound) {
+	if !deleted {
+		globalModelCacheGuard.abortWrite(cacheKey)
+		globalTableCacheGuard.abortTableWrite(tableName)
+		if errors.Is(deleteExecErr, common.ErrNotFound) {
 			log.Warnf("Attempted to delete non-existent record %s %d", tableName, id)
 			return common.ErrNotFound
 		}
-		return fmt.Errorf("delete operation failed (lock or db/cache exec): %w", err)
+		return fmt.Errorf("delete operation failed (lock or db/cache exec): %w", deleteExecErr)
 	}
 
-	// --- Trigger AfterDelete hook (only if lock and DB/Cache action succeeded) ---
+	defer globalTableCacheGuard.endTableWrite(tableName)
+	globalTableCacheGuard.barrierBeforeInvalidate(tableName)
+	_ = t.applyDeleteModelCache(ctx, cacheKey, true)
+	if reflect.ValueOf(value).IsValid() {
+		t.invalidateAffectedQueryCaches(ctx, value, value, false, true)
+	} else {
+		log.Warnf("deleteInternal: Model value invalid, skipping query cache invalidation for %s ID %d", tableName, id)
+	}
+
+	// --- Trigger AfterDelete hook (only if DB/Cache action succeeded) ---
 	if reflect.ValueOf(value).IsValid() {
 		if errHook := triggerEvent(ctx, EventTypeAfterDelete, value, nil); errHook != nil {
 			log.Warnf("AfterDelete hook failed: %v", errHook)
@@ -616,32 +725,6 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 	}
 
 	return nil // Success
-}
-
-func (t *Thing[T]) finalizeDelete(ctx context.Context, value T) error {
-	if t.cache == nil {
-		return nil
-	}
-	id := value.GetID()
-	cacheKey := generateCacheKey(t.info.TableName, id)
-	lockKey := cacheKey + ":lock"
-	err := WithLock(ctx, t.cache, lockKey, func(ctx context.Context) error {
-		if errCache := t.cache.Delete(ctx, cacheKey); errCache != nil && !errors.Is(errCache, common.ErrNotFound) {
-			log.Warnf("Failed to delete cache key %s during delete operation: %v", cacheKey, errCache)
-			return errCache
-		}
-		t.invalidateAffectedQueryCaches(ctx, value, value, false, true)
-		return nil
-	})
-	if err != nil {
-		log.Warnf("Failed to finalize delete cache state for %s %d: %v", t.info.TableName, id, err)
-	}
-	if reflect.ValueOf(value).IsValid() {
-		if errHook := triggerEvent(ctx, EventTypeAfterDelete, value, nil); errHook != nil {
-			log.Warnf("AfterDelete hook failed: %v", errHook)
-		}
-	}
-	return err
 }
 
 // ByID fetches a single model by its ID.
@@ -678,23 +761,42 @@ func (t *Thing[T]) SaveMany(values []T) error {
 	if err != nil {
 		return fmt.Errorf("SaveMany begin transaction failed: %w", err)
 	}
+	globalTableCacheGuard.beginTableWrite(t.info.TableName)
+	writeTokens := make(map[string]uint64, len(values))
 	committed := false
 	defer func() {
 		if !committed {
 			if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
 				log.Warnf("SaveMany rollback failed: %v", rollbackErr)
 			}
+			for cacheKey := range writeTokens {
+				globalModelCacheGuard.abortWrite(cacheKey)
+			}
+			globalTableCacheGuard.abortTableWrite(t.info.TableName)
 		}
 	}()
 
 	mutations := make([]saveMutation[T], 0, len(values))
+	modelActions := make(map[string]saveMutation[T], len(values))
 	for i, value := range values {
+		rv := reflect.ValueOf(value)
+		if rv.Kind() == reflect.Pointer && !rv.IsNil() && value.GetID() != 0 {
+			cacheKey := generateCacheKey(t.info.TableName, value.GetID())
+			if _, ok := writeTokens[cacheKey]; !ok {
+				writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(cacheKey)
+			}
+		}
 		mutation, err := t.saveWithExecutor(t.ctx, tx, value, true)
 		if err != nil {
 			return fmt.Errorf("SaveMany item %d failed: %w", i, err)
 		}
 		if mutation.applied {
+			cacheKey := generateCacheKey(t.info.TableName, mutation.value.GetID())
+			if _, ok := writeTokens[cacheKey]; !ok {
+				writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(cacheKey)
+			}
 			mutations = append(mutations, mutation)
+			modelActions[cacheKey] = mutation
 		}
 	}
 
@@ -703,8 +805,21 @@ func (t *Thing[T]) SaveMany(values []T) error {
 	}
 	committed = true
 
+	defer func() {
+		for cacheKey := range writeTokens {
+			globalModelCacheGuard.abortWrite(cacheKey)
+		}
+		globalTableCacheGuard.endTableWrite(t.info.TableName)
+	}()
+
+	globalTableCacheGuard.barrierBeforeInvalidate(t.info.TableName)
+	for cacheKey, mutation := range modelActions {
+		startEpoch, hasToken := writeTokens[cacheKey]
+		delete(writeTokens, cacheKey)
+		t.applySaveModelCache(t.ctx, mutation, startEpoch, hasToken, false)
+	}
 	for _, mutation := range mutations {
-		t.finalizeSave(t.ctx, mutation)
+		t.invalidateAndTriggerSaveHooks(t.ctx, mutation)
 	}
 	return nil
 }
@@ -792,12 +907,18 @@ func (t *Thing[T]) DeleteMany(values []T) error {
 	if err != nil {
 		return fmt.Errorf("DeleteMany begin transaction failed: %w", err)
 	}
+	globalTableCacheGuard.beginTableWrite(t.info.TableName)
+	writeTokens := make(map[string]uint64, len(values))
 	committed := false
 	defer func() {
 		if !committed {
 			if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
 				log.Warnf("DeleteMany rollback failed: %v", rollbackErr)
 			}
+			for cacheKey := range writeTokens {
+				globalModelCacheGuard.abortWrite(cacheKey)
+			}
+			globalTableCacheGuard.abortTableWrite(t.info.TableName)
 		}
 	}()
 
@@ -818,6 +939,11 @@ func (t *Thing[T]) DeleteMany(values []T) error {
 			}
 		}
 
+		cacheKey := generateCacheKey(t.info.TableName, id)
+		if _, ok := writeTokens[cacheKey]; !ok {
+			writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(cacheKey)
+		}
+
 		query := t.db.Builder().BuildDeleteSQL(t.info.TableName, t.info.PkName)
 		result, err := tx.Exec(t.ctx, query, id)
 		if err != nil {
@@ -835,11 +961,25 @@ func (t *Thing[T]) DeleteMany(values []T) error {
 	}
 	committed = true
 
+	defer func() {
+		for cacheKey := range writeTokens {
+			globalModelCacheGuard.abortWrite(cacheKey)
+		}
+		globalTableCacheGuard.endTableWrite(t.info.TableName)
+	}()
+
+	globalTableCacheGuard.barrierBeforeInvalidate(t.info.TableName)
 	var firstErr error
 	for _, value := range deletedValues {
-		if err := t.finalizeDelete(t.ctx, value); err != nil && firstErr == nil {
-			firstErr = err
+		cacheKey := generateCacheKey(t.info.TableName, value.GetID())
+		_, hasToken := writeTokens[cacheKey]
+		delete(writeTokens, cacheKey)
+		if hasToken {
+			if err := t.applyDeleteModelCache(t.ctx, cacheKey, true); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
+		t.invalidateAndTriggerDeleteHooks(t.ctx, value)
 	}
 	return firstErr
 }

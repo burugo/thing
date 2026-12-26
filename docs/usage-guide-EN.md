@@ -257,6 +257,8 @@ err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
 
 Nested `Transaction` calls are not supported. Reads inside a transaction bypass shared caches and use the transaction executor for uncommitted visibility; `ByIDs` and `Fetch` load entities in deduplicated `IN` batches (`ByIDBatchSize = 100`) on the transaction executor instead of issuing per-row `ByID` queries, and `CountPrecise` applies `KeepItem` over the transaction executor as well. Transactional `ByIDs` does not execute `Preload` against the global DB or shared cache.
 
+Concurrent cache coherency boundary: within a **single process**, Thing uses fixed-stripe per-key `epoch/active` guards and a table-level read-backfill barrier so late post-commit writebacks cannot overwrite newer commits or deletions (falling back to invalidation on overlap) and stale reads cannot backfill outdated models or lists, without imposing a global write lock across distinct keys. Across **multiple instances** sharing Redis, this guard is process-local; cross-instance write ordering still requires application serialization, short TTLs, or external versioning.
+
 ## Testing Cache Behavior
 
 Use `github.com/burugo/thing/thingtest` for cache test doubles:
