@@ -844,21 +844,74 @@ func (t *Thing[T]) DeleteMany(values []T) error {
 	return firstErr
 }
 
+// byIDsFromExecutor fetches models by primary key directly from the given
+// transaction executor in deduplicated batches without touching shared cache
+// or the global DB connection.
+func (t *Thing[T]) byIDsFromExecutor(ctx context.Context, executor sqlExecutor, ids []int64) (map[int64]T, error) {
+	results := make(map[int64]T, len(ids))
+	if len(ids) == 0 {
+		return results, nil
+	}
+	if executor == nil {
+		return nil, errors.New("byIDsFromExecutor: executor is nil")
+	}
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, errors.New("invalid ID provided (must be > 0)")
+		}
+	}
+
+	uniqueIDs := deduplicateInt64s(ids)
+	modelType := reflect.TypeOf((*T)(nil)).Elem()
+	if modelType.Kind() != reflect.Pointer {
+		return nil, fmt.Errorf("byIDsFromExecutor: modelType must be a pointer to struct, got %s", modelType.Kind())
+	}
+	elemType := modelType.Elem()
+	sliceType := reflect.SliceOf(elemType)
+	baseSelect := t.db.Builder().BuildSelectSQL(t.info.TableName, t.info.Columns)
+	quotedPK := quoteIdentifier(t.db.DialectName(), t.info.PkName)
+
+	for i := 0; i < len(uniqueIDs); i += ByIDBatchSize {
+		end := i + ByIDBatchSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		batchIDs := uniqueIDs[i:end]
+		placeholders := strings.Repeat("?,", len(batchIDs))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]interface{}, len(batchIDs))
+		for j, id := range batchIDs {
+			args[j] = id
+		}
+
+		query := fmt.Sprintf("%s WHERE %s IN (%s)", baseSelect, quotedPK, placeholders)
+		sliceVal := reflect.New(sliceType).Elem()
+		if err := executor.Select(ctx, sliceVal.Addr().Interface(), query, args...); err != nil {
+			log.Errorf("tx fetching batch [%d:%d] (%d ids) for %s failed: %v", i, end, len(batchIDs), t.info.TableName, err)
+			return nil, fmt.Errorf("tx fetch %s batch [%d:%d] (%d ids) failed: %w", t.info.TableName, i, end, len(batchIDs), err)
+		}
+
+		for j := 0; j < sliceVal.Len(); j++ {
+			modelPtr := sliceVal.Index(j).Addr().Interface()
+			model, ok := modelPtr.(T)
+			if !ok {
+				continue
+			}
+			id := model.GetID()
+			if id == 0 {
+				continue
+			}
+			setNewRecordFlagIfBaseModel(modelPtr, false)
+			results[id] = model
+		}
+	}
+	return results, nil
+}
+
 // ByIDs retrieves multiple records by their primary keys and optionally preloads relations.
 func (t *Thing[T]) ByIDs(ids []int64, preloads ...string) (map[int64]T, error) {
 	if t.inTransaction() {
-		results := make(map[int64]T, len(ids))
-		for _, id := range ids {
-			model, err := t.ByID(id)
-			if err != nil {
-				if errors.Is(err, common.ErrNotFound) {
-					continue
-				}
-				return nil, err
-			}
-			results[id] = model
-		}
-		return results, nil
+		return t.byIDsFromExecutor(t.ctx, t.txExecutor(), ids)
 	}
 	modelType := reflect.TypeOf((*T)(nil)).Elem()
 	resultsMapReflect, err := fetchModelsByIDsInternal(t.ctx, t.cache, t.db, t.info, modelType, ids)

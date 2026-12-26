@@ -209,6 +209,12 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 // KeepItem, which is more expensive on large result sets. Its result is cached
 // under a dedicated key so it never overwrites the approximate Count() cache.
 func (cr *CachedResult[T]) CountPrecise() (int64, error) {
+	if cr.thing != nil && cr.thing.inTransaction() {
+		if !cr.thing.info.HasCustomKeepItem {
+			return cr.countFromExecutor(cr.thing.ctx, cr.thing.txExecutor())
+		}
+		return cr.countPreciseFromExecutor(cr.thing.ctx, cr.thing.txExecutor())
+	}
 	if cr.thing == nil || cr.thing.cache == nil || cr.thing.db == nil {
 		return 0, errors.New("CountPrecise: CachedResult not properly initialized")
 	}
@@ -707,6 +713,42 @@ func (cr *CachedResult[T]) countFromExecutor(ctx context.Context, executor inter
 	return count, nil
 }
 
+func (cr *CachedResult[T]) countPreciseFromExecutor(ctx context.Context, executor interface {
+	Select(context.Context, interface{}, string, ...interface{}) error
+},
+) (int64, error) {
+	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
+		return 0, errors.New("CountPrecise: CachedResult not properly initialized")
+	}
+	var count int64
+	currentOffset := 0
+	const batchSize = 500
+	for {
+		ids, err := cr.fetchIDsFromExecutor(ctx, executor, currentOffset, batchSize)
+		if err != nil {
+			return 0, err
+		}
+		if len(ids) == 0 {
+			break
+		}
+		models, err := cr.thing.ByIDs(ids)
+		if err != nil {
+			return 0, err
+		}
+		for _, id := range ids {
+			model, found := models[id]
+			if found && (cr.params.IncludeDeleted || model.KeepItem()) {
+				count++
+			}
+		}
+		currentOffset += len(ids)
+		if len(ids) < batchSize {
+			break
+		}
+	}
+	return count, nil
+}
+
 func (cr *CachedResult[T]) fetchFromExecutor(ctx context.Context, executor interface {
 	Select(context.Context, interface{}, string, ...interface{}) error
 }, offset, limit int,
@@ -714,22 +756,61 @@ func (cr *CachedResult[T]) fetchFromExecutor(ctx context.Context, executor inter
 	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
 		return nil, errors.New("Fetch: CachedResult not properly initialized")
 	}
-	ids, err := cr.fetchIDsFromExecutor(ctx, executor, offset, limit)
-	if err != nil {
-		return nil, err
-	}
-	if len(ids) == 0 {
+	if limit <= 0 {
 		return []T{}, nil
 	}
-	models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
-	if err != nil {
-		return nil, err
+	if !cr.thing.info.HasCustomKeepItem || cr.params.IncludeDeleted {
+		ids, err := cr.fetchIDsFromExecutor(ctx, executor, offset, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			return []T{}, nil
+		}
+		models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
+		if err != nil {
+			return nil, err
+		}
+		results := make([]T, 0, len(ids))
+		for _, id := range ids {
+			model, found := models[id]
+			if found && (cr.params.IncludeDeleted || model.KeepItem()) {
+				results = append(results, model)
+			}
+		}
+		return results, nil
 	}
-	results := make([]T, 0, len(ids))
-	for _, id := range ids {
-		model, found := models[id]
-		if found && (cr.params.IncludeDeleted || model.KeepItem()) {
-			results = append(results, model)
+
+	batchSize := limit
+	if batchSize < ByIDBatchSize {
+		batchSize = ByIDBatchSize
+	}
+	results := make([]T, 0, limit)
+	currentOffset := offset
+	for len(results) < limit {
+		ids, err := cr.fetchIDsFromExecutor(ctx, executor, currentOffset, batchSize)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			break
+		}
+		models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			model, found := models[id]
+			if found && model.KeepItem() {
+				results = append(results, model)
+				if len(results) >= limit {
+					break
+				}
+			}
+		}
+		currentOffset += len(ids)
+		if len(ids) < batchSize {
+			break
 		}
 	}
 	return results, nil

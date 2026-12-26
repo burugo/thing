@@ -255,7 +255,7 @@ err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
 })
 ```
 
-Nested `Transaction` calls are not supported. Reads inside a transaction bypass caches and use the transaction executor for uncommitted visibility.
+Nested `Transaction` calls are not supported. Reads inside a transaction bypass shared caches and use the transaction executor for uncommitted visibility; `ByIDs` and `Fetch` load entities in deduplicated `IN` batches (`ByIDBatchSize = 100`) on the transaction executor instead of issuing per-row `ByID` queries, and `CountPrecise` applies `KeepItem` over the transaction executor as well. Transactional `ByIDs` does not execute `Preload` against the global DB or shared cache.
 
 ## Testing Cache Behavior
 

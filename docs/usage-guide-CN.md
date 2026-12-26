@@ -255,7 +255,7 @@ err := thing.Transaction(ctx, func(tx *thing.TxSession) error {
 })
 ```
 
-V1 不支持嵌套 `Transaction`。事务内读取会绕过缓存并使用事务 executor，以保证未提交数据可见。
+V1 不支持嵌套 `Transaction`。事务内读取会绕过共享缓存并使用当前事务 executor，以保证未提交数据可见；`ByIDs` 与 `Fetch` 会在事务 executor 上按去重主键分批执行 `IN` 查询（默认每批 `ByIDBatchSize = 100`），避免逐条 `ByID` 的 N+1 开销，`CountPrecise` 在自定义 `KeepItem` 模型下也会基于事务 executor 精确统计。事务内 `ByIDs` 不执行跨全局连接/共享缓存的 `Preload`。
 
 ## 测试缓存行为
 
