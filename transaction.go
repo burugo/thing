@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/burugo/thing/common"
 	"github.com/burugo/thing/internal/cache"
@@ -107,6 +108,71 @@ func (tx *TxSession) canReuseSnapshots() bool {
 	return tx != nil && tx.db != nil && tx.db.DialectName() == "sqlite"
 }
 
+type snapshotFieldSpec struct {
+	index      []int
+	needsClone bool
+	strict     bool
+}
+
+var (
+	snapshotFieldPlanCache sync.Map // map[reflect.Type][]snapshotFieldSpec
+	snapshotTimeType       = reflect.TypeOf(time.Time{})
+)
+
+func fieldNeedsDeepClone(t reflect.Type) bool {
+	if t == snapshotTimeType {
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.String:
+		return false
+	default:
+		return true
+	}
+}
+
+func getSnapshotFieldPlan(info *schema.ModelInfo, modelType reflect.Type) []snapshotFieldSpec {
+	if cached, ok := snapshotFieldPlanCache.Load(modelType); ok {
+		return cached.([]snapshotFieldSpec)
+	}
+	specs := make([]snapshotFieldSpec, 0, len(info.CompareFields)+len(info.Fields))
+	copiedFields := make(map[string]struct{}, len(info.CompareFields))
+	// Include every CompareFields entry (including diff:"-" persisted columns)
+	// so both snapshots and tx post-commit cache values remain complete.
+	for _, f := range info.CompareFields {
+		if len(f.Index) == 0 {
+			continue
+		}
+		specs = append(specs, snapshotFieldSpec{
+			index:      f.Index,
+			needsClone: fieldNeedsDeepClone(f.Type),
+			strict:     true,
+		})
+		copiedFields[f.GoName] = struct{}{}
+	}
+	for _, fieldName := range info.Fields {
+		if _, ok := copiedFields[fieldName]; ok {
+			continue
+		}
+		sf, ok := modelType.FieldByName(fieldName)
+		if !ok || len(sf.Index) == 0 {
+			continue
+		}
+		specs = append(specs, snapshotFieldSpec{
+			index:      sf.Index,
+			needsClone: fieldNeedsDeepClone(sf.Type),
+			strict:     false,
+		})
+	}
+	snapshotFieldPlanCache.Store(modelType, specs)
+	return specs
+}
+
 func cloneModelForSnapshot(info *schema.ModelInfo, model interface{}) (interface{}, bool) {
 	if info == nil || model == nil {
 		return nil, false
@@ -119,43 +185,21 @@ func cloneModelForSnapshot(info *schema.ModelInfo, model interface{}) (interface
 	if srcElem.Kind() != reflect.Struct {
 		return nil, false
 	}
-	dstPtr := reflect.New(srcElem.Type())
+	modelType := srcElem.Type()
+	dstPtr := reflect.New(modelType)
 	dstElem := dstPtr.Elem()
 
-	copiedFields := make(map[string]bool, len(info.Fields))
-	// Copy every CompareFields entry (including diff:"-" persisted columns) so
-	// both snapshots and tx post-commit cache values remain complete.
-	for _, f := range info.CompareFields {
-		if len(f.Index) == 0 {
-			continue
-		}
-		srcField := srcElem.FieldByIndex(f.Index)
-		dstField := dstElem.FieldByIndex(f.Index)
+	for _, spec := range getSnapshotFieldPlan(info, modelType) {
+		srcField := srcElem.FieldByIndex(spec.index)
+		dstField := dstElem.FieldByIndex(spec.index)
 		if !srcField.IsValid() || !dstField.IsValid() || !dstField.CanSet() || !srcField.CanInterface() {
-			return nil, false
-		}
-		clonedVal, err := utils.CloneForCache(srcField.Interface())
-		if err != nil {
-			return nil, false
-		}
-		if clonedVal == nil {
-			dstField.Set(reflect.Zero(dstField.Type()))
-		} else {
-			cv := reflect.ValueOf(clonedVal)
-			if !cv.Type().AssignableTo(dstField.Type()) {
+			if spec.strict {
 				return nil, false
 			}
-			dstField.Set(cv)
-		}
-		copiedFields[f.GoName] = true
-	}
-	for _, fieldName := range info.Fields {
-		if copiedFields[fieldName] {
 			continue
 		}
-		srcField := srcElem.FieldByName(fieldName)
-		dstField := dstElem.FieldByName(fieldName)
-		if !srcField.IsValid() || !dstField.IsValid() || !dstField.CanSet() || !srcField.CanInterface() {
+		if !spec.needsClone {
+			dstField.Set(srcField)
 			continue
 		}
 		clonedVal, err := utils.CloneForCache(srcField.Interface())
@@ -176,30 +220,37 @@ func cloneModelForSnapshot(info *schema.ModelInfo, model interface{}) (interface
 	return dstPtr.Interface(), true
 }
 
-func (tx *TxSession) recordSnapshot(info *schema.ModelInfo, model interface{}) {
+// recordSnapshot stores an isolated immutable clone of model in the transaction
+// snapshot map and returns it so callers (e.g. registerTxSave) can reuse it
+// without cloning the same model twice.
+func (tx *TxSession) recordSnapshot(info *schema.ModelInfo, model interface{}) (interface{}, bool) {
 	if !tx.canReuseSnapshots() || info == nil || model == nil {
-		return
+		return nil, false
 	}
 	m, ok := model.(Model)
 	if !ok {
-		return
+		return nil, false
 	}
 	id := m.GetID()
 	if id <= 0 {
-		return
+		return nil, false
 	}
 	cloned, ok := cloneModelForSnapshot(info, model)
 	if !ok {
-		return
+		return nil, false
 	}
 	tx.mu.Lock()
-	defer tx.mu.Unlock()
 	if tx.snapshots == nil {
 		tx.snapshots = make(map[txSnapshotKey]interface{})
 	}
 	tx.snapshots[txSnapshotKey{table: info.TableName, id: id}] = cloned
+	tx.mu.Unlock()
+	return cloned, true
 }
 
+// loadSnapshot returns the stored immutable snapshot directly. Callers must
+// treat the returned model as read-only; subsequent writes replace the map
+// entry with a fresh clone rather than mutating it in place.
 func (tx *TxSession) loadSnapshot(info *schema.ModelInfo, table string, id int64) (interface{}, bool) {
 	if !tx.canReuseSnapshots() || info == nil || id <= 0 {
 		return nil, false
@@ -210,8 +261,7 @@ func (tx *TxSession) loadSnapshot(info *schema.ModelInfo, table string, id int64
 	if !ok || stored == nil {
 		return nil, false
 	}
-	// Return a fresh clone so caller mutations never corrupt the stored snapshot.
-	return cloneModelForSnapshot(info, stored)
+	return stored, true
 }
 
 func (tx *TxSession) deleteSnapshot(table string, id int64) {
@@ -484,9 +534,12 @@ func (t *Thing[T]) registerTxSave(mutation saveMutation[T]) {
 	if !t.inTransaction() || !mutation.applied {
 		return
 	}
-	if cloned, ok := cloneModelForSnapshot(t.info, mutation.value); ok {
-		if typed, ok := cloned.(T); ok {
-			mutation.cacheValue = typed
+	cacheValRV := reflect.ValueOf(mutation.cacheValue)
+	if !cacheValRV.IsValid() || (cacheValRV.Kind() == reflect.Pointer && cacheValRV.IsNil()) {
+		if cloned, ok := cloneModelForSnapshot(t.info, mutation.value); ok {
+			if typed, ok := cloned.(T); ok {
+				mutation.cacheValue = typed
+			}
 		}
 	}
 	t.txSession.ensureTableWrite(t.info.TableName)

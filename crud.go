@@ -569,7 +569,11 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 	mutation.changedFields = changedFields
 	mutation.applied = true
 	if t.inTransaction() {
-		t.txSession.recordSnapshot(t.info, value)
+		if cloned, ok := t.txSession.recordSnapshot(t.info, value); ok {
+			if typed, ok := cloned.(T); ok {
+				mutation.cacheValue = typed
+			}
+		}
 	}
 	return mutation, nil
 }
@@ -870,11 +874,6 @@ func (t *Thing[T]) saveNewOneWithPlan(
 	setCreatedAtTimestamp(value, now)
 	setUpdatedAtTimestamp(value, now)
 
-	// Re-check ID in case a BeforeSave/BeforeCreate hook mutated it.
-	if value.GetID() != 0 {
-		return t.saveWithExecutor(ctx, executor, value, true)
-	}
-
 	elem := reflect.ValueOf(value).Elem()
 	args := plan.args
 	for k, idx := range plan.fieldIdx {
@@ -939,7 +938,11 @@ func (t *Thing[T]) saveNewOneWithPlan(
 	}
 	mutation.applied = true
 	if t.inTransaction() {
-		t.txSession.recordSnapshot(t.info, value)
+		if cloned, ok := t.txSession.recordSnapshot(t.info, value); ok {
+			if typed, ok := cloned.(T); ok {
+				mutation.cacheValue = typed
+			}
+		}
 	}
 	return mutation, nil
 }
