@@ -259,6 +259,8 @@ Nested `Transaction` calls are not supported. Reads inside a transaction bypass 
 
 Concurrent cache coherency boundary: within a **single process**, Thing uses fixed-stripe per-key `epoch/active` guards and a table-level read-backfill barrier so late post-commit writebacks cannot overwrite newer commits or deletions (falling back to invalidation on overlap) and stale reads cannot backfill outdated models or lists, without imposing a global write lock across distinct keys. Across **multiple instances** sharing Redis, this guard is process-local; cross-instance write ordering still requires application serialization, short TTLs, or external versioning.
 
+In-transaction snapshot reuse: on SQLite (which provides serializable/snapshot isolation by default), `TxSession` keeps isolated deep-cloned field snapshots so updating a row after `ByID`, `ByIDs`, `Save`, or `SaveMany` skips the redundant `getOriginalForSave` SELECT. `Delete` drops the row snapshot, `tx.Exec` clears all snapshots, and `tx.Touch` clears snapshots for the touched tables. PostgreSQL (default `READ COMMITTED`) and MySQL (InnoDB current-read on `UPDATE`) conservatively keep re-reading from the executor to guarantee accurate change detection and cache invalidation.
+
 ## Testing Cache Behavior
 
 Use `github.com/burugo/thing/thingtest` for cache test doubles:

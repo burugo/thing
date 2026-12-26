@@ -5,10 +5,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 
 	"github.com/burugo/thing/common"
 	"github.com/burugo/thing/internal/cache"
+	"github.com/burugo/thing/internal/schema"
+	"github.com/burugo/thing/internal/utils"
 )
 
 type transactionContextKey struct{}
@@ -16,6 +19,11 @@ type transactionContextKey struct{}
 // testHookAfterTxCommit is an unexported test hook invoked after dbTx.Commit()
 // succeeds and before session.finalize(ctx) runs. Nil in production.
 var testHookAfterTxCommit func(ctx context.Context)
+
+type txSnapshotKey struct {
+	table string
+	id    int64
+}
 
 type txModelAction struct {
 	tableName string
@@ -37,6 +45,7 @@ type TxSession struct {
 	writeTokens  map[string]uint64
 	tableWrites  map[string]uint64
 	modelActions map[string]txModelAction
+	snapshots    map[txSnapshotKey]interface{}
 	aborted      bool
 }
 
@@ -54,7 +63,10 @@ func (tx *TxSession) Exec(query string, args ...interface{}) (sql.Result, error)
 	if tx == nil || tx.tx == nil {
 		return nil, errors.New("tx session exec: transaction is nil")
 	}
-	return tx.tx.Exec(tx.Context(), query, args...)
+	res, err := tx.tx.Exec(tx.Context(), query, args...)
+	// Raw SQL may modify any table; drop cached in-tx snapshots unconditionally.
+	tx.clearAllSnapshots()
+	return res, err
 }
 
 // Touch declares that raw SQL in the transaction modified the given tables.
@@ -74,6 +86,135 @@ func (tx *TxSession) Touch(tableNames ...string) {
 		}
 		tx.touched[tableName] = struct{}{}
 		tx.ensureTableWriteLocked(tableName)
+		tx.clearTableSnapshotsLocked(tableName)
+	}
+}
+
+// canReuseSnapshots returns true only for dialects whose default transaction
+// isolation prevents concurrent external writes from making an in-tx snapshot
+// stale for diffing (SQLite provides serializable/snapshot isolation).
+// PostgreSQL defaults to READ COMMITTED and MySQL InnoDB UPDATE uses current
+// read, so non-SQLite dialects conservatively re-read from the executor.
+func (tx *TxSession) canReuseSnapshots() bool {
+	return tx != nil && tx.db != nil && tx.db.DialectName() == "sqlite"
+}
+
+func cloneModelForSnapshot(info *schema.ModelInfo, model interface{}) (interface{}, bool) {
+	if info == nil || model == nil {
+		return nil, false
+	}
+	rv := reflect.ValueOf(model)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return nil, false
+	}
+	srcElem := rv.Elem()
+	if srcElem.Kind() != reflect.Struct {
+		return nil, false
+	}
+	dstPtr := reflect.New(srcElem.Type())
+	dstElem := dstPtr.Elem()
+
+	copiedPK := false
+	for _, f := range info.CompareFields {
+		if f.IgnoreInDiff || len(f.Index) == 0 {
+			continue
+		}
+		if f.DBColumn == info.PkName {
+			copiedPK = true
+		}
+		srcField := srcElem.FieldByIndex(f.Index)
+		dstField := dstElem.FieldByIndex(f.Index)
+		if !srcField.IsValid() || !dstField.IsValid() || !dstField.CanSet() || !srcField.CanInterface() {
+			return nil, false
+		}
+		clonedVal, err := utils.CloneForCache(srcField.Interface())
+		if err != nil {
+			return nil, false
+		}
+		if clonedVal == nil {
+			dstField.Set(reflect.Zero(dstField.Type()))
+			continue
+		}
+		cv := reflect.ValueOf(clonedVal)
+		if !cv.Type().AssignableTo(dstField.Type()) {
+			return nil, false
+		}
+		dstField.Set(cv)
+	}
+	if !copiedPK {
+		if pkFieldName, ok := info.ColumnToFieldMap[info.PkName]; ok {
+			srcPK := srcElem.FieldByName(pkFieldName)
+			dstPK := dstElem.FieldByName(pkFieldName)
+			if srcPK.IsValid() && dstPK.IsValid() && dstPK.CanSet() && srcPK.Type().AssignableTo(dstPK.Type()) {
+				dstPK.Set(srcPK)
+			}
+		}
+	}
+	setNewRecordFlagIfBaseModel(dstPtr.Interface(), false)
+	return dstPtr.Interface(), true
+}
+
+func (tx *TxSession) recordSnapshot(info *schema.ModelInfo, model interface{}) {
+	if !tx.canReuseSnapshots() || info == nil || model == nil {
+		return
+	}
+	m, ok := model.(Model)
+	if !ok {
+		return
+	}
+	id := m.GetID()
+	if id <= 0 {
+		return
+	}
+	cloned, ok := cloneModelForSnapshot(info, model)
+	if !ok {
+		return
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.snapshots == nil {
+		tx.snapshots = make(map[txSnapshotKey]interface{})
+	}
+	tx.snapshots[txSnapshotKey{table: info.TableName, id: id}] = cloned
+}
+
+func (tx *TxSession) loadSnapshot(info *schema.ModelInfo, table string, id int64) (interface{}, bool) {
+	if !tx.canReuseSnapshots() || info == nil || id <= 0 {
+		return nil, false
+	}
+	tx.mu.Lock()
+	stored, ok := tx.snapshots[txSnapshotKey{table: table, id: id}]
+	tx.mu.Unlock()
+	if !ok || stored == nil {
+		return nil, false
+	}
+	// Return a fresh clone so caller mutations never corrupt the stored snapshot.
+	return cloneModelForSnapshot(info, stored)
+}
+
+func (tx *TxSession) deleteSnapshot(table string, id int64) {
+	if tx == nil || id <= 0 {
+		return
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	delete(tx.snapshots, txSnapshotKey{table: table, id: id})
+}
+
+func (tx *TxSession) clearAllSnapshots() {
+	if tx == nil {
+		return
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	tx.snapshots = nil
+}
+
+func (tx *TxSession) clearTableSnapshotsLocked(table string) {
+	for k := range tx.snapshots {
+		if k.table == table {
+			delete(tx.snapshots, k)
+		}
 	}
 }
 
@@ -133,6 +274,7 @@ func (tx *TxSession) abort() {
 	tx.tableWrites = nil
 	tx.modelActions = nil
 	tx.finalizers = nil
+	tx.snapshots = nil
 	tx.mu.Unlock()
 
 	for cacheKey := range tokens {
@@ -163,6 +305,7 @@ func (tx *TxSession) finalize(ctx context.Context) error {
 	tx.tableWrites = nil
 	tx.modelActions = nil
 	tx.finalizers = nil
+	tx.snapshots = nil
 	tx.mu.Unlock()
 
 	// Drain in-flight query cache readers before deleting any query keys.
@@ -308,6 +451,11 @@ func (t *Thing[T]) txExecutor() Tx {
 func (t *Thing[T]) registerTxSave(mutation saveMutation[T]) {
 	if !t.inTransaction() || !mutation.applied {
 		return
+	}
+	if cloned, ok := cloneModelForSnapshot(t.info, mutation.value); ok {
+		if typed, ok := cloned.(T); ok {
+			mutation.cacheValue = typed
+		}
 	}
 	t.txSession.ensureTableWrite(t.info.TableName)
 	cacheKey := generateCacheKey(t.info.TableName, mutation.value.GetID())

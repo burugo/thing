@@ -246,6 +246,7 @@ func (t *Thing[T]) byIDInternal(ctx context.Context, id int64, dest *T) error {
 			return err
 		}
 		setNewRecordFlagIfBaseModel(model, false)
+		t.txSession.recordSnapshot(t.info, model)
 		*dest = model
 		return nil
 	}
@@ -291,10 +292,19 @@ func (r insertResult) RowsAffected() (int64, error) { return r.rowsAffected, nil
 
 type saveMutation[T Model] struct {
 	value         T
+	cacheValue    T // Cloned snapshot for post-commit cache writeback/invalidation when mutated inside a tx
 	original      T
 	isNew         bool
 	changedFields map[string]interface{}
 	applied       bool
+}
+
+func (m saveMutation[T]) effectiveCacheValue() T {
+	rv := reflect.ValueOf(m.cacheValue)
+	if rv.IsValid() && (rv.Kind() != reflect.Pointer || !rv.IsNil()) {
+		return m.cacheValue
+	}
+	return m.value
 }
 
 // saveInternal handles both creating and updating records.
@@ -456,12 +466,24 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 		}
 	} else {
 		// --- UPDATE Path ---
-		// Fetch the original record to compare against (优先查缓存)
+		// Prefer an isolated in-transaction snapshot on dialects that support it;
+		// otherwise read the original row from the executor.
 		original = utils.NewPtr[T]()
-		if readOriginalFromExecutor {
-			err = t.getOriginalForSave(ctx, executor, id, original)
-		} else {
-			err = t.byIDInternal(ctx, id, &original)
+		loadedFromSnapshot := false
+		if readOriginalFromExecutor && t.inTransaction() {
+			if snap, ok := t.txSession.loadSnapshot(t.info, t.info.TableName, id); ok {
+				if typed, ok := snap.(T); ok {
+					original = typed
+					loadedFromSnapshot = true
+				}
+			}
+		}
+		if !loadedFromSnapshot {
+			if readOriginalFromExecutor {
+				err = t.getOriginalForSave(ctx, executor, id, original)
+			} else {
+				err = t.byIDInternal(ctx, id, &original)
+			}
 		}
 		if err != nil {
 			// If not found, use a non-nil zero value pointer for original
@@ -542,6 +564,9 @@ func (t *Thing[T]) saveWithExecutor(ctx context.Context, executor sqlExecutor, v
 
 	mutation.changedFields = changedFields
 	mutation.applied = true
+	if t.inTransaction() {
+		t.txSession.recordSnapshot(t.info, value)
+	}
 	return mutation, nil
 }
 
@@ -554,7 +579,7 @@ func (t *Thing[T]) applySaveModelCache(ctx context.Context, mutation saveMutatio
 	if !mutation.applied {
 		return
 	}
-	value := mutation.value
+	value := mutation.effectiveCacheValue()
 	modelValue := reflect.ValueOf(value)
 	switch {
 	case t.cache == nil:
@@ -592,11 +617,13 @@ func (t *Thing[T]) invalidateAndTriggerSaveHooks(ctx context.Context, mutation s
 	if !mutation.applied {
 		return
 	}
+	cacheValue := mutation.effectiveCacheValue()
+	cacheModelValue := reflect.ValueOf(cacheValue)
+	if t.cache != nil && cacheModelValue.IsValid() {
+		t.invalidateAffectedQueryCaches(ctx, cacheValue, mutation.original, mutation.isNew, false)
+	}
 	value := mutation.value
 	modelValue := reflect.ValueOf(value)
-	if t.cache != nil && modelValue.IsValid() {
-		t.invalidateAffectedQueryCaches(ctx, value, mutation.original, mutation.isNew, false)
-	}
 	if modelValue.IsValid() {
 		if mutation.isNew {
 			if err := triggerEvent(ctx, EventTypeAfterCreate, value, nil); err != nil {
@@ -677,6 +704,7 @@ func (t *Thing[T]) deleteInternal(ctx context.Context, value T) error {
 			log.Debugf("DB DELETE: Record %s %d not found.", tableName, id)
 			return common.ErrNotFound
 		}
+		t.txSession.deleteSnapshot(tableName, id)
 		t.registerTxDelete(value)
 		return nil
 	}
@@ -865,6 +893,9 @@ func (t *Thing[T]) saveNewBatchWithExecutor(ctx context.Context, executor sqlExe
 					setter.SetID(returnedIDs[j])
 				}
 				setNewRecordFlagIfBaseModel(item, false)
+			}
+			if t.inTransaction() {
+				t.txSession.recordSnapshot(t.info, item)
 			}
 			mutations = append(mutations, saveMutation[T]{
 				value:   item,
@@ -1233,6 +1264,9 @@ func (t *Thing[T]) byIDsFromExecutor(ctx context.Context, executor sqlExecutor, 
 				continue
 			}
 			setNewRecordFlagIfBaseModel(modelPtr, false)
+			if t.inTransaction() {
+				t.txSession.recordSnapshot(t.info, modelPtr)
+			}
 			results[id] = model
 		}
 	}

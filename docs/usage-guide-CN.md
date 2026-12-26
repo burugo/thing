@@ -259,6 +259,8 @@ V1 不支持嵌套 `Transaction`。事务内读取会绕过共享缓存并使用
 
 并发缓存一致性边界：在**单进程**内，Thing 通过固定条带的按键 `epoch/active` 保护和表级读回填屏障，防止并发事务提交后迟到写回覆盖较新提交或已删除记录（冲突时退化为失效而非旧值覆盖），并防止读回填覆盖较新模型或列表失效，且不对不同键施加全局写锁。在**多实例部署**（如共享 Redis）下，该保护仅作用于本进程，跨实例并发写回顺序仍需依赖业务串行化、短 TTL 或外部版本控制。
 
+事务内快照复用：在默认具备快照/可串行化隔离的 SQLite 事务内，Thing 会在 `TxSession` 中保留与调用方对象隔离的字段级深拷贝快照，`ByID` / `ByIDs` / `Save` / `SaveMany` 后再次更新同一行可跳过重复的 `getOriginalForSave` 查询；`Delete` 会移除快照，`tx.Exec` 会清空全事务快照，`tx.Touch` 会清空指定表快照。PostgreSQL（默认 `READ COMMITTED`）和 MySQL（InnoDB 更新当前读）保守维持数据库回读，确保变更检测与缓存失效正确。
+
 ## 测试缓存行为
 
 测试替身请使用 `github.com/burugo/thing/thingtest`：
