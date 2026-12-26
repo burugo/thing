@@ -132,38 +132,17 @@ func ExpandInClauses(_ Dialector, where string, args []interface{}) (string, []i
 
 // BuildInsertSQL constructs an INSERT statement for the given table and columns.
 func (b *SQLBuilder) BuildInsertSQL(tableName string, columns []string) string {
-	return b.BuildBatchInsertSQL(tableName, columns, 1)
-}
-
-// BuildBatchInsertSQL constructs a multi-row INSERT statement for rowCount rows
-// using dialect-specific identifier quoting and bind placeholders.
-func (b *SQLBuilder) BuildBatchInsertSQL(tableName string, columns []string, rowCount int) string {
-	if tableName == "" || len(columns) == 0 || rowCount <= 0 {
-		log.Errorf("BuildBatchInsertSQL called with incomplete info: TableName='%s', Columns=%d, RowCount=%d", tableName, len(columns), rowCount)
+	if tableName == "" || len(columns) == 0 {
+		log.Errorf("BuildInsertSQL called with incomplete info: TableName='%s', Columns=%d", tableName, len(columns))
 		return ""
 	}
 	quotedCols := make([]string, len(columns))
+	placeholders := make([]string, len(columns))
 	for i, c := range columns {
 		quotedCols[i] = b.Dialect.Quote(c)
+		placeholders[i] = b.Dialect.Placeholder(i + 1) // Use dialect-specific placeholders
 	}
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "INSERT INTO %s (%s) VALUES ", b.Dialect.Quote(tableName), strings.Join(quotedCols, ", "))
-	paramIdx := 1
-	for r := 0; r < rowCount; r++ {
-		if r > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteByte('(')
-		for c := range columns {
-			if c > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteString(b.Dialect.Placeholder(paramIdx))
-			paramIdx++
-		}
-		sb.WriteByte(')')
-	}
-	return sb.String()
+	return fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", b.Dialect.Quote(tableName), strings.Join(quotedCols, ", "), strings.Join(placeholders, ", "))
 }
 
 // BuildUpdateSQL constructs an UPDATE statement for the given table, set clauses, and primary key.

@@ -95,7 +95,7 @@ func makeNewUsers(prefix string, n int) []*User {
 	return out
 }
 
-func TestSaveManyBatchInsert_SQLCountsAndMetrics(t *testing.T) {
+func TestSaveManyPreparedInsert_SQLCountsAndMetrics(t *testing.T) {
 	for _, n := range []int{1, 100, 1000} {
 		t.Run(fmt.Sprintf("standalone_n=%d", n), func(t *testing.T) {
 			db, cleanup := setupSaveManyBatchDB(t, false)
@@ -116,16 +116,9 @@ func TestSaveManyBatchInsert_SQLCountsAndMetrics(t *testing.T) {
 				n, txs, execs, sel, gets, execs+sel+gets, elapsed)
 
 			assert.Equal(t, 1, txs)
-			switch n {
-			case 1:
-				assert.Equal(t, 1, execs+sel)
-			case 100:
-				assert.Equal(t, 1, execs+sel, "100 new users should fit in 1 multi-row INSERT")
-			case 1000:
-				assert.Equal(t, 6, execs+sel, "1000 new users with 5 cols (<=999 params) should take 6 multi-row INSERTs")
-			}
+			assert.Equal(t, n, execs, "exact per-row INSERT avoids unguaranteed RETURNING row order")
+			assert.Equal(t, 0, sel)
 
-			// Verify every generated ID is unique and matches DB row
 			seen := make(map[int64]bool, n)
 			for i, u := range batch {
 				require.NotZero(t, u.ID)
@@ -160,19 +153,65 @@ func TestSaveManyBatchInsert_SQLCountsAndMetrics(t *testing.T) {
 				n, txs, execs, sel, gets, execs+sel+gets, elapsed)
 
 			assert.Equal(t, 1, txs)
-			switch n {
-			case 1:
-				assert.Equal(t, 1, execs+sel)
-			case 100:
-				assert.Equal(t, 1, execs+sel)
-			case 1000:
-				assert.Equal(t, 6, execs+sel)
-			}
+			assert.Equal(t, n, execs)
+			assert.Equal(t, 0, sel)
 		})
 	}
 }
 
-func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
+func TestSaveManyPreparedInsert_DuplicatePointersAndSemantics(t *testing.T) {
+	t.Run("duplicate object pointers insert once across adjacent, non-adjacent, cross-200, and in-tx", func(t *testing.T) {
+		db, cleanup := setupSaveManyBatchDB(t, false)
+		defer cleanup()
+		users, err := thing.New[*User](db, thing.DefaultLocalCache)
+		require.NoError(t, err)
+
+		// Adjacent [u, u] (TestReviewRepeat)
+		u := &User{Name: "Alice", Email: "alice@example.com"}
+		require.NoError(t, users.SaveMany([]*User{u, u}))
+		var count int64
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		assert.Equal(t, int64(1), count)
+		assert.Equal(t, int64(1), u.ID)
+
+		// Identical content but distinct pointers MUST insert two separate rows
+		d1 := &User{Name: "Same", Email: "same@example.com"}
+		d2 := &User{Name: "Same", Email: "same@example.com"}
+		require.NoError(t, users.SaveMany([]*User{d1, d2}))
+		assert.NotEqual(t, d1.ID, d2.ID)
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		assert.Equal(t, int64(3), count)
+
+		// Non-adjacent duplicate pointer [x, y, x]
+		x := &User{Name: "X", Email: "x@example.com"}
+		y := &User{Name: "Y", Email: "y@example.com"}
+		require.NoError(t, users.SaveMany([]*User{x, y, x}))
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		assert.Equal(t, int64(5), count)
+		assert.NotZero(t, x.ID)
+		assert.NotZero(t, y.ID)
+		assert.NotEqual(t, x.ID, y.ID)
+
+		// Cross-200 duplicate pointer
+		cross := makeNewUsers("cross", 205)
+		dup := &User{Name: "cross-dup", Email: "cd@example.com"}
+		cross[0] = dup
+		cross[204] = dup
+		require.NoError(t, users.SaveMany(cross))
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		assert.Equal(t, int64(5+204), count)
+
+		// In-tx duplicate pointer
+		inTxDup := &User{Name: "tx-dup", Email: "txd@example.com"}
+		require.NoError(t, thing.Transaction(context.Background(), func(tx *thing.TxSession) error {
+			txUsers, err := thing.UseTx[*User](tx)
+			require.NoError(t, err)
+			return txUsers.SaveMany([]*User{inTxDup, inTxDup})
+		}))
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		assert.Equal(t, int64(5+204+1), count)
+	})
+
 	t.Run("mixed creates and updates preserve order, hooks, and post-commit caches", func(t *testing.T) {
 		db, cleanup := setupSaveManyBatchDB(t, true)
 		defer cleanup()
@@ -185,7 +224,6 @@ func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
 		existing := &User{Name: "orig", Email: "orig@example.com"}
 		require.NoError(t, users.Save(existing))
 
-		// Warm list cache before SaveMany
 		listParams := thing.QueryParams{Order: "id ASC"}
 		warmList, err := users.Query(listParams).Fetch(0, 20)
 		require.NoError(t, err)
@@ -219,7 +257,6 @@ func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
 			if err := txUsers.SaveMany([]*User{c1, c2, &existingCopy, c3}); err != nil {
 				return err
 			}
-			// In-tx visibility before commit
 			inTx, err := txUsers.ByIDs([]int64{c1.ID, c2.ID, existing.ID, c3.ID})
 			if err != nil {
 				return err
@@ -239,7 +276,6 @@ func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
 		assert.False(t, c2.IsNewRecord())
 		assert.False(t, c3.IsNewRecord())
 
-		// Post-commit model cache & list cache updated
 		afterList, err := users.Query(listParams).Fetch(0, 20)
 		require.NoError(t, err)
 		require.Len(t, afterList, 4)
@@ -248,9 +284,12 @@ func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
 		assert.Equal(t, "hooked:c2", gotC2.Name)
 	})
 
-	t.Run("mid-batch unique violation rolls back all rows and leaves cache untouched", func(t *testing.T) {
+	t.Run("mid-batch unique violation, nil element, and hook failure roll back all rows", func(t *testing.T) {
 		db, cleanup := setupSaveManyBatchDB(t, true)
 		defer cleanup()
+		thingtest.ResetListeners()
+		defer thingtest.ResetListeners()
+
 		users, err := thing.New[*User](db, thing.DefaultLocalCache)
 		require.NoError(t, err)
 
@@ -260,31 +299,21 @@ func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, warm, 1)
 
-		batch := []*User{
+		err = users.SaveMany([]*User{
 			{Name: "ok1", Email: "ok1@example.com"},
 			{Name: "dup", Email: "dup@example.com"},
 			{Name: "ok2", Email: "ok2@example.com"},
-		}
-		err = users.SaveMany(batch)
+		})
 		require.Error(t, err)
 
 		var count int64
 		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
 		assert.Equal(t, int64(1), count)
 
-		after, err := users.Order("id ASC").Fetch(0, 10)
-		require.NoError(t, err)
-		assert.Len(t, after, 1)
-	})
-
-	t.Run("mid-batch hook failure rolls back earlier items", func(t *testing.T) {
-		db, cleanup := setupSaveManyBatchDB(t, false)
-		defer cleanup()
-		thingtest.ResetListeners()
-		defer thingtest.ResetListeners()
-
-		users, err := thing.New[*User](db, thing.DefaultLocalCache)
-		require.NoError(t, err)
+		err = users.SaveMany([]*User{{Name: "before-nil", Email: "bn@example.com"}, nil})
+		require.Error(t, err)
+		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
+		assert.Equal(t, int64(1), count)
 
 		hookErr := errors.New("reject item")
 		thing.RegisterListener(thing.EventTypeBeforeCreate, func(ctx context.Context, et thing.EventType, model interface{}, _ interface{}) error {
@@ -293,24 +322,23 @@ func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
 			}
 			return nil
 		})
-
 		err = users.SaveMany([]*User{
 			{Name: "good1", Email: "g1@example.com"},
 			{Name: "bad", Email: "b@example.com"},
 			{Name: "good2", Email: "g2@example.com"},
 		})
 		require.ErrorIs(t, err, hookErr)
-
-		var count int64
 		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
-		assert.Zero(t, count)
+		assert.Equal(t, int64(1), count)
+
+		after, err := users.Order("id ASC").Fetch(0, 10)
+		require.NoError(t, err)
+		assert.Len(t, after, 1)
 	})
 
-	t.Run("non-contiguous generated IDs map accurately to each struct", func(t *testing.T) {
+	t.Run("non-contiguous generated IDs map accurately to each struct and mysql uses exec", func(t *testing.T) {
 		db, cleanup := setupSaveManyBatchDB(t, false)
 		defer cleanup()
-		// Create gaps by inserting & deleting so AUTOINCREMENT is non-trivial,
-		// and verify each struct's ID matches its exact DB row.
 		_, err := db.DB().Exec(`CREATE TRIGGER skip_id_after_insert AFTER INSERT ON users BEGIN UPDATE sqlite_sequence SET seq = seq + 7 WHERE name = 'users'; END`)
 		require.NoError(t, err)
 
@@ -330,92 +358,54 @@ func TestSaveManyBatchInsert_SemanticsAndRollback(t *testing.T) {
 			require.NoError(t, db.DB().QueryRow(`SELECT name FROM users WHERE id = ?`, u.ID).Scan(&dbName))
 			assert.Equal(t, u.Name, dbName, "struct ID %d must match DB row", u.ID)
 		}
-	})
 
-	t.Run("nil element, mysql fallback, chunk boundaries 198/199/200, and multi-chunk hook rollback", func(t *testing.T) {
-		db, cleanup := setupSaveManyBatchDB(t, false)
-		defer cleanup()
-		thingtest.ResetListeners()
-		defer thingtest.ResetListeners()
-
-		users, err := thing.New[*User](db, thing.DefaultLocalCache)
-		require.NoError(t, err)
-
-		// nil element fails and rolls back preceding items in the transaction
-		err = users.SaveMany([]*User{{Name: "before-nil", Email: "bn@example.com"}, nil})
-		require.Error(t, err)
-		var count int64
-		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
-		assert.Zero(t, count)
-
-		// MySQL dialect falls back to single-row EXECs
 		mysqlDB := &dialectOverrideDB{batchCountingDB: db, dialect: "mysql"}
 		mysqlUsers, err := thing.New[*User](mysqlDB, thing.DefaultLocalCache)
 		require.NoError(t, err)
 		db.resetAll()
 		require.NoError(t, mysqlUsers.SaveMany(makeNewUsers("my", 5)))
 		sel, _, execs := db.counts()
-		assert.Equal(t, 0, sel, "mysql fallback must not use INSERT ... RETURNING")
-		assert.Equal(t, 5, execs, "mysql fallback must execute 5 single-row INSERTs")
-
-		// Explicit chunk boundaries for 5-column User (999 / 5 = 199 rows per INSERT)
-		for _, tc := range []struct {
-			n    int
-			want int
-		}{{198, 1}, {199, 1}, {200, 2}} {
-			db.resetAll()
-			require.NoError(t, users.SaveMany(makeNewUsers(fmt.Sprintf("cb%d", tc.n), tc.n)))
-			sel, _, execs := db.counts()
-			assert.Equal(t, tc.want, sel+execs, "n=%d should issue %d batch INSERTs", tc.n, tc.want)
-		}
-
-		// True multi-chunk hook rollback: chunk 1 (199 rows) inserts into DB before chunk 2 item #205 fails BeforeCreate
-		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
-		beforeCount := count
-		hookErr := errors.New("chunk2 hook abort")
-		thing.RegisterListener(thing.EventTypeBeforeCreate, func(ctx context.Context, et thing.EventType, model interface{}, _ interface{}) error {
-			if model.(*User).Name == "mc-205" {
-				return hookErr
-			}
-			return nil
-		})
-		err = users.SaveMany(makeNewUsers("mc", 220))
-		require.ErrorIs(t, err, hookErr)
-		require.NoError(t, db.DB().QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count))
-		assert.Equal(t, beforeCount, count, "chunk 1 DB inserts must roll back when chunk 2 hook fails")
+		assert.Equal(t, 0, sel)
+		assert.Equal(t, 5, execs)
 	})
 }
 
-func BenchmarkSaveMany_100(b *testing.B) {
-	db, cleanup := setupSaveManyBatchDB(b, false)
-	defer cleanup()
-	users, err := thing.New[*User](db, thing.DefaultLocalCache)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		batch := makeNewUsers("b100", 100)
-		if err := users.SaveMany(batch); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-func BenchmarkSaveMany_1000(b *testing.B) {
-	db, cleanup := setupSaveManyBatchDB(b, false)
-	defer cleanup()
-	users, err := thing.New[*User](db, thing.DefaultLocalCache)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		batch := makeNewUsers("b1000", 1000)
-		if err := users.SaveMany(batch); err != nil {
-			b.Fatal(err)
-		}
+func BenchmarkSaveMany_Sweep(b *testing.B) {
+	for _, n := range []int{1, 2, 4, 8, 16, 32, 100, 1000} {
+		b.Run(fmt.Sprintf("standalone_n=%d", n), func(b *testing.B) {
+			db, cleanup := setupSaveManyBatchDB(b, false)
+			defer cleanup()
+			users, err := thing.New[*User](db, thing.DefaultLocalCache)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				batch := makeNewUsers("bs", n)
+				if err := users.SaveMany(batch); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("in_tx_n=%d", n), func(b *testing.B) {
+			_, cleanup := setupSaveManyBatchDB(b, false)
+			defer cleanup()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				batch := makeNewUsers("bt", n)
+				err := thing.Transaction(context.Background(), func(tx *thing.TxSession) error {
+					txUsers, err := thing.UseTx[*User](tx)
+					if err != nil {
+						return err
+					}
+					return txUsers.SaveMany(batch)
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

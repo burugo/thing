@@ -524,6 +524,25 @@ func (tx *tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.
 	return result, nil
 }
 
+// PrepareInsertReturningID prepares an INSERT ... RETURNING <pk> statement on
+// this transaction and returns a function that executes it for one row and
+// scans the exact generated primary key.
+func (tx *tx) PrepareInsertReturningID(ctx context.Context, query string) (func(context.Context, ...interface{}) (int64, error), func() error, error) {
+	reboundQuery := tx.builder.Rebind(query)
+	stmt, err := tx.tx.PrepareContext(ctx, reboundQuery)
+	if err != nil {
+		return nil, nil, fmt.Errorf("postgres Tx PrepareContext error: %w", err)
+	}
+	execFn := func(execCtx context.Context, args ...interface{}) (int64, error) {
+		var id int64
+		if err := stmt.QueryRowContext(execCtx, args...).Scan(&id); err != nil {
+			return 0, fmt.Errorf("postgres Tx stmt insert returning error: %w", err)
+		}
+		return id, nil
+	}
+	return execFn, stmt.Close, nil
+}
+
 // Register the PostgreSQL introspector factory at init time to avoid import cycles.
 func init() {
 	thing.RegisterIntrospectorFactory("postgres", func(adapter thing.DBAdapter) driversSchema.Introspector {

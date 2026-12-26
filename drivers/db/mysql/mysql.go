@@ -508,6 +508,22 @@ func (tx *tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.
 	return result, nil
 }
 
+// PrepareExec prepares a statement on this transaction for repeated execution.
+func (tx *tx) PrepareExec(ctx context.Context, query string) (func(context.Context, ...interface{}) (sql.Result, error), func() error, error) {
+	stmt, err := tx.tx.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, nil, fmt.Errorf("mysql Tx PrepareContext error: %w", err)
+	}
+	execFn := func(execCtx context.Context, args ...interface{}) (sql.Result, error) {
+		res, err := stmt.ExecContext(execCtx, args...)
+		if err != nil {
+			return nil, fmt.Errorf("mysql Tx stmt ExecContext error: %w", err)
+		}
+		return res, nil
+	}
+	return execFn, stmt.Close, nil
+}
+
 // DB returns the underlying *sql.DB for advanced use cases.
 func (a *adapter) DB() *sql.DB {
 	return a.db

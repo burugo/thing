@@ -500,6 +500,22 @@ func (t *tx) Exec(ctx context.Context, query string, args ...interface{}) (sql.R
 	return result, nil
 }
 
+// PrepareExec prepares a statement on this transaction for repeated execution.
+func (t *tx) PrepareExec(ctx context.Context, query string) (func(context.Context, ...interface{}) (sql.Result, error), func() error, error) {
+	stmt, err := t.tx.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sqlite Tx PrepareContext error: %w", err)
+	}
+	execFn := func(execCtx context.Context, args ...interface{}) (sql.Result, error) {
+		res, err := stmt.ExecContext(execCtx, args...)
+		if err != nil {
+			return nil, fmt.Errorf("sqlite Tx stmt ExecContext error: %w", err)
+		}
+		return res, nil
+	}
+	return execFn, stmt.Close, nil
+}
+
 // Commit commits the transaction.
 func (t *tx) Commit() error {
 	err := t.tx.Commit()

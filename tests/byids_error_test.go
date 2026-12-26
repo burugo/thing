@@ -148,6 +148,33 @@ func (t *faultInjectTx) Exec(ctx context.Context, query string, args ...interfac
 	return t.Tx.Exec(ctx, query, args...)
 }
 
+func (t *faultInjectTx) PrepareExec(ctx context.Context, query string) (func(context.Context, ...interface{}) (sql.Result, error), func() error, error) {
+	type preparer interface {
+		PrepareExec(context.Context, string) (func(context.Context, ...interface{}) (sql.Result, error), func() error, error)
+	}
+	p, ok := t.Tx.(preparer)
+	if !ok {
+		return func(execCtx context.Context, args ...interface{}) (sql.Result, error) {
+			return t.Exec(execCtx, query, args...)
+		}, func() error { return nil }, nil
+	}
+	execFn, closeFn, err := p.PrepareExec(ctx, query)
+	if err != nil {
+		return nil, nil, err
+	}
+	wrapped := func(execCtx context.Context, args ...interface{}) (sql.Result, error) {
+		t.parent.mu.Lock()
+		t.parent.execCalls++
+		cb := t.parent.onExec
+		t.parent.mu.Unlock()
+		if cb != nil {
+			cb(query, args)
+		}
+		return execFn(execCtx, args...)
+	}
+	return wrapped, closeFn, nil
+}
+
 type prefixCleaner interface {
 	DeleteByPrefix(ctx context.Context, prefix string) error
 }
