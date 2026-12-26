@@ -120,15 +120,22 @@ func (t *Thing[T]) InvalidateQueryCaches(ctx context.Context) error {
 	if t.cache == nil {
 		return nil
 	}
+	globalTableCacheGuard.barrierBeforeInvalidate(t.info.TableName)
 	keys := cache.GlobalCacheIndex.GetQueryKeysForTable(t.info.TableName)
+	locker := cache.GlobalCacheKeyLocker
 	var firstErr error
 	for _, key := range keys {
-		if err := t.cache.Delete(ctx, key); err != nil && !errors.Is(err, common.ErrNotFound) {
+		locker.Lock(key)
+		err := t.cache.Delete(ctx, key)
+		if err == nil || errors.Is(err, common.ErrNotFound) {
+			cache.GlobalCacheIndex.DeregisterQuery(key)
+		} else {
 			log.Warnf("Failed to delete query cache key %s: %v", key, err)
 			if firstErr == nil {
 				firstErr = err
 			}
 		}
+		locker.Unlock(key)
 	}
 	return firstErr
 }
@@ -363,10 +370,8 @@ func (t *Thing[T]) invalidateAffectedQueryCaches(ctx context.Context, model T, o
 		var writeErr error
 		// List and count query caches are both invalidated instead of patched in place.
 		writeErr = t.cache.Delete(ctx, key)
-		if writeErr == nil {
-			// Key deleted; it will be re-registered on next Fetch.
-			// CacheIndex cleanup happens via periodic GC to avoid premature deregistration.
-		} else if errors.Is(writeErr, common.ErrNotFound) {
+		if writeErr == nil || errors.Is(writeErr, common.ErrNotFound) {
+			cache.GlobalCacheIndex.DeregisterQuery(key)
 			writeErr = nil
 		}
 
@@ -592,6 +597,7 @@ func (m *localCache) Get(ctx context.Context, key string) (string, error) {
 		// Remove expired key
 		m.store.Delete(key)
 		m.expiryStore.Delete(key)
+		cache.GlobalCacheIndex.DeregisterQuery(key)
 		m.counters.getExpired.Add(1)
 		return "", common.ErrNotFound
 	}
@@ -964,6 +970,7 @@ func (m *localCache) GetQueryIDs(ctx context.Context, queryKey string) ([]int64,
 		// Remove expired key
 		m.store.Delete(queryKey)
 		m.expiryStore.Delete(queryKey)
+		cache.GlobalCacheIndex.DeregisterQuery(queryKey)
 		m.counters.getQueryIDsExpired.Add(1)
 		return nil, common.ErrNotFound
 	}

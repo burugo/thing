@@ -535,11 +535,14 @@ func TestThing_Query_IncrementalCacheUpdate(t *testing.T) {
 
 	cacheClient.ResetCalls()
 
-	// --- Test Case 5: Create item, then Soft Delete it ---
+	// --- Test Case 5: Create item, warm query cache, then Soft Delete it ---
 	user2 := User{BaseModel: thing.BaseModel{}, Name: "Test User Incremental", Email: "inc2@test.com"}
 	err = thingUser.Save(&user2)
 	require.NoError(t, err)
-	cacheClient.ResetCalls() // Reset after creation
+	// Re-warm query cache after creation because Save immediately deregisters invalidated keys.
+	_, err = thingUser.Query(params).Fetch(0, 10)
+	require.NoError(t, err)
+	cacheClient.ResetCalls() // Reset after creation and re-warm
 
 	// Soft delete using the dedicated method
 	err = thingUser.SoftDelete(&user2)

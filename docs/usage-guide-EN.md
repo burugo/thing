@@ -362,6 +362,8 @@ High cache hit rate comes from returning application reads to this shape:
 query list IDs -> ByIDs/model cache -> assemble result
 ```
 
+Automatic high-cardinality query admission (no extra API): Thing groups queries by normalized template (table, `IncludeDeleted`, `Order`, and `Where` with parameters/literals normalized). Low-cardinality templates (≤ 16 distinct keys for range templates, ≤ 64 for equality templates) cache on first access as before. High-cardinality cursor templates automatically switch to 2-hit admission (512-entry doorkeeper) with a per-template active cap (256; rejects new admissions when full without evicting cached entries). Unadmitted one-shot cursors skip list/count query caching and `GlobalCacheIndex` registration while still hydrating through `ByIDs` to reuse and warm the model cache. Invalidated or expired query keys are deregistered immediately from the index.
+
 ### Query ID Lists First, Then Use ByIDs
 
 If the business flow already has IDs, use them directly:

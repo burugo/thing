@@ -80,6 +80,7 @@ type valueIndexEntry struct {
 // O(1)-per-key deregistration instead of a full index scan.
 type keyLocation struct {
 	table          string
+	template       string
 	depFields      []string          // fields added to dependencyIndex[table]
 	fieldIdxFields []string          // fields added to fieldIndex[table]
 	valueEntries   []valueIndexEntry // (field,value) slots added to valueIndex[table]
@@ -136,7 +137,8 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 
 	// Track every slot this key occupies so DeregisterQuery can undo them
 	// without scanning the whole index.
-	loc := &keyLocation{table: tableName}
+	tmpl, isRange := buildQueryTemplate(extractKeyPrefix(cacheKey), tableName, params)
+	loc := &keyLocation{table: tableName, template: tmpl}
 
 	// Register key -> params mapping
 	idx.keyToParams[cacheKey] = params
@@ -223,6 +225,7 @@ func (idx *CacheIndex) RegisterQuery(tableName, cacheKey string, params types.Qu
 	}
 
 	idx.keyLocations[cacheKey] = loc
+	GlobalQueryAdmission.OnRegister(tmpl, isRange)
 }
 
 func (idx *CacheIndex) warnUnsupportedWhereLocked(tableName, where string, err error) {
@@ -523,6 +526,7 @@ func (idx *CacheIndex) GetInvalidationContext(tableName string, fieldValues map[
 // Primarily useful for testing purposes to ensure test isolation.
 func ResetGlobalCacheIndex() {
 	GlobalCacheIndex = NewCacheIndex()
+	GlobalQueryAdmission.Reset()
 	log.Debugf("Global Cache Index Reset") // Add log for visibility
 }
 
@@ -560,6 +564,7 @@ func (idx *CacheIndex) DeregisterQuery(cacheKey string) {
 		return
 	}
 	delete(idx.keyLocations, cacheKey)
+	GlobalQueryAdmission.OnDeregister(loc.template)
 	table := loc.table
 
 	// tableToQueryKeys

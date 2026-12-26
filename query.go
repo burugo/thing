@@ -194,6 +194,12 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 	cr.hasLoadedCount = true
 
 	globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
+		if !cache.GlobalQueryAdmission.ShouldAdmit(cr.thing.info.TableName, "count", cacheKey, toInternalQueryParams(cr.params)) {
+			return
+		}
+		locker := cache.GlobalCacheKeyLocker
+		locker.Lock(cacheKey)
+		defer locker.Unlock(cacheKey)
 		cacheSetErr := cr.thing.cache.Set(cr.thing.ctx, cacheKey, strconv.FormatInt(dbCount, 10), getGlobalCacheTTL())
 		if cacheSetErr != nil {
 			log.Warnf("failed to cache count for key %s: %v", cacheKey, cacheSetErr)
@@ -257,6 +263,12 @@ func (cr *CachedResult[T]) CountPrecise() (int64, error) {
 		return 0, err
 	}
 	globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
+		if !cache.GlobalQueryAdmission.ShouldAdmit(cr.thing.info.TableName, "count_precise", preciseKey, toInternalQueryParams(cr.params)) {
+			return
+		}
+		locker := cache.GlobalCacheKeyLocker
+		locker.Lock(preciseKey)
+		defer locker.Unlock(preciseKey)
 		_, _ = cr.cachePreciseCount(preciseKey, count)
 	})
 	return count, nil
@@ -411,13 +423,14 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 	}
 
 	// 3. Handle Cache Miss or Error
-	if errors.Is(idsCacheErr, common.ErrNotFound) || errors.Is(idsCacheErr, common.ErrQueryCacheNoneResult) {
-		// Normal cache miss or explicit none result found.
-	} else { // Handle unexpected errors
-		// Log unexpected errors but treat as cache miss
+	if !errors.Is(idsCacheErr, common.ErrNotFound) && !errors.Is(idsCacheErr, common.ErrQueryCacheNoneResult) {
 		log.Warnf("cache GetQueryIDs error for list key %s: %v", listCacheKey, idsCacheErr)
 	}
 
+	return cr.fetchDataFromDB(listCacheKey)
+}
+
+func (cr *CachedResult[T]) fetchDataFromDB(listCacheKey string) ([]int64, error) {
 	// 4. Cache Miss: Query Database and filter results
 	snapTableEpoch, snapTableActive := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
 	// 4a. Prepare to collect valid, non-deleted IDs
@@ -507,23 +520,30 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 		testHookBeforeQueryCacheSet(cr.thing.ctx, cr.thing.info.TableName)
 	}
 	globalTableCacheGuard.tryBackfillQuery(cr.thing.info.TableName, snapTableEpoch, snapTableActive, func() {
+		locker := cache.GlobalCacheKeyLocker
+		locker.Lock(listCacheKey)
 		cacheSetErr := cr.thing.cache.SetQueryIDs(cr.thing.ctx, listCacheKey, validIDs, getGlobalCacheTTL())
 		if cacheSetErr != nil {
 			log.Warnf("failed to cache list IDs for key %s: %v", listCacheKey, cacheSetErr)
 		}
 		// Register the list key
 		cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, listCacheKey, toInternalQueryParams(cr.params))
+		locker.Unlock(listCacheKey)
 
 		// If fetched count < limit, update Count cache as well (handles count=0 correctly)
 		if len(validIDs) < cacheListCountLimit { // Changed to < for clarity
 			countCacheKey := cr.generateCountCacheKey()
-			countStr := strconv.FormatInt(int64(len(validIDs)), 10) // Correctly gets "0" if len is 0
-			countSetErr := cr.thing.cache.Set(cr.thing.ctx, countCacheKey, countStr, getGlobalCacheTTL())
-			if countSetErr != nil {
-				log.Warnf("failed to update count cache (key: %s) after list fetch: %v", countCacheKey, countSetErr)
+			if cache.GlobalQueryAdmission.ShouldAdmit(cr.thing.info.TableName, "count", countCacheKey, toInternalQueryParams(cr.params)) {
+				countStr := strconv.FormatInt(int64(len(validIDs)), 10) // Correctly gets "0" if len is 0
+				locker.Lock(countCacheKey)
+				countSetErr := cr.thing.cache.Set(cr.thing.ctx, countCacheKey, countStr, getGlobalCacheTTL())
+				if countSetErr != nil {
+					log.Warnf("failed to update count cache (key: %s) after list fetch: %v", countCacheKey, countSetErr)
+				}
+				// Register the count key
+				cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, countCacheKey, toInternalQueryParams(cr.params))
+				locker.Unlock(countCacheKey)
 			}
-			// Register the count key
-			cache.GlobalCacheIndex.RegisterQuery(cr.thing.info.TableName, countCacheKey, toInternalQueryParams(cr.params))
 		}
 	})
 	return validIDs, nil // Return filtered valid IDs (or empty slice)
@@ -579,8 +599,26 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 	}
 
 	// 1. Ensure initial IDs are loaded (from cache or DB first attempt)
-	if err := cr._fetch(); err != nil {
-		return nil, fmt.Errorf("failed to fetch underlying IDs: %w", err)
+	if !cr.hasLoadedIDs {
+		listCacheKey := cr.generateListCacheKey()
+		cachedIDs, idsCacheErr := cr.thing.cache.GetQueryIDs(cr.thing.ctx, listCacheKey)
+		if idsCacheErr == nil {
+			cr.cachedIDs = cachedIDs
+			cr.hasLoadedIDs = true
+		} else {
+			if !errors.Is(idsCacheErr, common.ErrNotFound) && !errors.Is(idsCacheErr, common.ErrQueryCacheNoneResult) {
+				log.Warnf("cache GetQueryIDs error for list key %s: %v", listCacheKey, idsCacheErr)
+			}
+			if !cache.GlobalQueryAdmission.ShouldAdmit(cr.thing.info.TableName, "list", listCacheKey, toInternalQueryParams(cr.params)) {
+				return cr.fetchUncached(offset, limit)
+			}
+			ids, err := cr.fetchDataFromDB(listCacheKey)
+			if err != nil {
+				return nil, fmt.Errorf("failed to fetch underlying IDs: %w", err)
+			}
+			cr.cachedIDs = ids
+			cr.hasLoadedIDs = true
+		}
 	}
 
 	// Handle case where query yielded no results initially
@@ -701,6 +739,69 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 
 	log.Debugf("Fetch returning %d/%d requested results", len(finalResults), limit)
 	return finalResults, nil
+}
+
+// fetchUncached fetches the requested page directly from the database for IDs
+// while still hydrating entities through ByIDs so the model cache is reused
+// and warmed. It writes no list/count query cache keys and registers nothing
+// in GlobalCacheIndex.
+func (cr *CachedResult[T]) fetchUncached(offset, limit int) ([]T, error) {
+	if limit <= 0 {
+		return []T{}, nil
+	}
+	if !cr.thing.info.HasCustomKeepItem || cr.params.IncludeDeleted {
+		ids, err := cr._fetch_ids_from_db(offset, limit)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch IDs from database: %w", err)
+		}
+		if len(ids) == 0 {
+			return []T{}, nil
+		}
+		models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch models for query: %w", err)
+		}
+		results := make([]T, 0, len(ids))
+		for _, id := range ids {
+			if model, found := models[id]; found && (cr.params.IncludeDeleted || model.KeepItem()) {
+				results = append(results, model)
+			}
+		}
+		return results, nil
+	}
+
+	batchSize := limit
+	if batchSize < ByIDBatchSize {
+		batchSize = ByIDBatchSize
+	}
+	results := make([]T, 0, limit)
+	currentOffset := offset
+	for len(results) < limit {
+		ids, err := cr._fetch_ids_from_db(currentOffset, batchSize)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch IDs from database: %w", err)
+		}
+		if len(ids) == 0 {
+			break
+		}
+		models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch models for query: %w", err)
+		}
+		for _, id := range ids {
+			if model, found := models[id]; found && model.KeepItem() {
+				results = append(results, model)
+				if len(results) >= limit {
+					break
+				}
+			}
+		}
+		currentOffset += len(ids)
+		if len(ids) < batchSize {
+			break
+		}
+	}
+	return results, nil
 }
 
 func (cr *CachedResult[T]) countFromExecutor(ctx context.Context, executor interface {
