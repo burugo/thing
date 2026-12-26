@@ -665,6 +665,19 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 	if len(cr.cachedIDs) == 0 {
 		return []T{}, nil
 	}
+	if limit <= 0 {
+		return []T{}, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	// Custom KeepItem caches only up to cacheListCountLimit visible IDs; if the
+	// requested window extends past that cap, paginate over visible rows directly
+	// so offset/limit match CountPrecise and transactional/uncached Fetch.
+	if cr.thing.info.HasCustomKeepItem && !cr.params.IncludeDeleted &&
+		len(cr.cachedIDs) == cacheListCountLimit && offset+limit > len(cr.cachedIDs) {
+		return cr.fetchUncached(offset, limit)
+	}
 
 	// Get total count for this query to determine if there are more records to fetch
 	totalCount, err := cr.Count()
@@ -781,25 +794,34 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 	return finalResults, nil
 }
 
-// fetchUncached fetches the requested page directly from the database for IDs
-// while still hydrating entities through ByIDs so the model cache is reused
-// and warmed. It writes no list/count query cache keys and registers nothing
-// in GlobalCacheIndex.
-func (cr *CachedResult[T]) fetchUncached(offset, limit int) ([]T, error) {
+// fetchVisiblePage resolves (offset, limit) over visible rows. For models
+// without custom KeepItem (or when IncludeDeleted is true), it delegates
+// directly to SQL LIMIT/OFFSET. For custom KeepItem queries, it scans
+// candidate IDs in bounded batches, skips the first offset visible rows, and
+// applies preloads only to the returned page.
+func (cr *CachedResult[T]) fetchVisiblePage(
+	offset, limit int,
+	fetchIDs func(dbOffset, dbLimit int) ([]int64, error),
+	loadModels func(ids []int64) (map[int64]T, error),
+	applyPreloads func(results []T) error,
+) ([]T, error) {
 	if limit <= 0 {
 		return []T{}, nil
 	}
+	if offset < 0 {
+		offset = 0
+	}
 	if !cr.thing.info.HasCustomKeepItem || cr.params.IncludeDeleted {
-		ids, err := cr._fetch_ids_from_db(offset, limit)
+		ids, err := fetchIDs(offset, limit)
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch IDs from database: %w", err)
+			return nil, err
 		}
 		if len(ids) == 0 {
 			return []T{}, nil
 		}
-		models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
+		models, err := loadModels(ids)
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch models for query: %w", err)
+			return nil, err
 		}
 		results := make([]T, 0, len(ids))
 		for _, id := range ids {
@@ -807,41 +829,100 @@ func (cr *CachedResult[T]) fetchUncached(offset, limit int) ([]T, error) {
 				results = append(results, model)
 			}
 		}
+		if applyPreloads != nil && len(results) > 0 {
+			if err := applyPreloads(results); err != nil {
+				return nil, err
+			}
+		}
 		return results, nil
 	}
 
-	batchSize := limit
+	const maxScanBatch = 500
+	batchSize := offset + limit
 	if batchSize < ByIDBatchSize {
 		batchSize = ByIDBatchSize
 	}
+	if batchSize > maxScanBatch {
+		batchSize = maxScanBatch
+	}
+
 	results := make([]T, 0, limit)
-	currentOffset := offset
+	visibleSkipped := 0
+	dbOffset := 0
 	for len(results) < limit {
-		ids, err := cr._fetch_ids_from_db(currentOffset, batchSize)
+		ids, err := fetchIDs(dbOffset, batchSize)
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch IDs from database: %w", err)
+			return nil, err
 		}
 		if len(ids) == 0 {
 			break
 		}
-		models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
+		models, err := loadModels(ids)
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch models for query: %w", err)
+			return nil, err
 		}
 		for _, id := range ids {
-			if model, found := models[id]; found && model.KeepItem() {
-				results = append(results, model)
-				if len(results) >= limit {
-					break
-				}
+			model, found := models[id]
+			if !found || !model.KeepItem() {
+				continue
+			}
+			if visibleSkipped < offset {
+				visibleSkipped++
+				continue
+			}
+			results = append(results, model)
+			if len(results) >= limit {
+				break
 			}
 		}
-		currentOffset += len(ids)
+		dbOffset += len(ids)
 		if len(ids) < batchSize {
 			break
 		}
 	}
+	if applyPreloads != nil && len(results) > 0 {
+		if err := applyPreloads(results); err != nil {
+			return nil, err
+		}
+	}
 	return results, nil
+}
+
+// fetchUncached fetches the requested page directly from the database for IDs
+// while still hydrating entities through ByIDs so the model cache is reused
+// and warmed. It writes no list/count query cache keys and registers nothing
+// in GlobalCacheIndex.
+func (cr *CachedResult[T]) fetchUncached(offset, limit int) ([]T, error) {
+	var applyPreloads func(results []T) error
+	if len(cr.params.Preloads) > 0 {
+		applyPreloads = func(results []T) error {
+			for _, preloadName := range cr.params.Preloads {
+				if err := cr.thing.preloadRelations(cr.thing.ctx, results, preloadName); err != nil {
+					return fmt.Errorf("failed to apply preload %s: %w", preloadName, err)
+				}
+			}
+			return nil
+		}
+	}
+	return cr.fetchVisiblePage(
+		offset,
+		limit,
+		func(dbOffset, dbLimit int) ([]int64, error) {
+			ids, err := cr._fetch_ids_from_db(dbOffset, dbLimit)
+			if err != nil {
+				return nil, fmt.Errorf("failed to fetch IDs from database: %w", err)
+			}
+			return ids, nil
+		},
+		func(ids []int64) (map[int64]T, error) {
+			models, err := cr.thing.ByIDs(ids)
+			if err != nil {
+				return nil, fmt.Errorf("failed to fetch models for query: %w", err)
+			}
+			return models, nil
+		},
+		applyPreloads,
+	)
 }
 
 func (cr *CachedResult[T]) countFromExecutor(ctx context.Context, executor interface {
@@ -911,64 +992,17 @@ func (cr *CachedResult[T]) fetchFromExecutor(ctx context.Context, executor inter
 	if cr.thing == nil || cr.thing.db == nil || cr.thing.info == nil {
 		return nil, errors.New("Fetch: CachedResult not properly initialized")
 	}
-	if limit <= 0 {
-		return []T{}, nil
-	}
-	if !cr.thing.info.HasCustomKeepItem || cr.params.IncludeDeleted {
-		ids, err := cr.fetchIDsFromExecutor(ctx, executor, offset, limit)
-		if err != nil {
-			return nil, err
-		}
-		if len(ids) == 0 {
-			return []T{}, nil
-		}
-		models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
-		if err != nil {
-			return nil, err
-		}
-		results := make([]T, 0, len(ids))
-		for _, id := range ids {
-			model, found := models[id]
-			if found && (cr.params.IncludeDeleted || model.KeepItem()) {
-				results = append(results, model)
-			}
-		}
-		return results, nil
-	}
-
-	batchSize := limit
-	if batchSize < ByIDBatchSize {
-		batchSize = ByIDBatchSize
-	}
-	results := make([]T, 0, limit)
-	currentOffset := offset
-	for len(results) < limit {
-		ids, err := cr.fetchIDsFromExecutor(ctx, executor, currentOffset, batchSize)
-		if err != nil {
-			return nil, err
-		}
-		if len(ids) == 0 {
-			break
-		}
-		models, err := cr.thing.ByIDs(ids, cr.params.Preloads...)
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range ids {
-			model, found := models[id]
-			if found && model.KeepItem() {
-				results = append(results, model)
-				if len(results) >= limit {
-					break
-				}
-			}
-		}
-		currentOffset += len(ids)
-		if len(ids) < batchSize {
-			break
-		}
-	}
-	return results, nil
+	return cr.fetchVisiblePage(
+		offset,
+		limit,
+		func(dbOffset, dbLimit int) ([]int64, error) {
+			return cr.fetchIDsFromExecutor(ctx, executor, dbOffset, dbLimit)
+		},
+		func(ids []int64) (map[int64]T, error) {
+			return cr.thing.ByIDs(ids, cr.params.Preloads...)
+		},
+		nil,
+	)
 }
 
 // All retrieves all records matching the query.
