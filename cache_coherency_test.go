@@ -55,7 +55,7 @@ func newCoherencySQLite(t *testing.T) DBAdapter {
 func (a *coherencySQLiteAdapter) DB() *sql.DB         { return a.db }
 func (a *coherencySQLiteAdapter) Builder() SQLBuilder { return a.builder }
 func (a *coherencySQLiteAdapter) DialectName() string { return "sqlite" }
-func (a *coherencySQLiteAdapter) Close() error { return a.db.Close() }
+func (a *coherencySQLiteAdapter) Close() error        { return a.db.Close() }
 
 func (a *coherencySQLiteAdapter) GetCount(ctx context.Context, table, where string, args []interface{}) (int64, error) {
 	q := a.builder.BuildCountSQL(table, where)

@@ -36,7 +36,7 @@ func TestThing_ByID_Cache_MissAndSet(t *testing.T) {
 	foundUser, err := th.ByID(user.ID)
 	require.NoError(t, err)
 	require.NotNil(t, foundUser)
-	assert.Equal(t, user.ID, (foundUser).ID)
+	assert.Equal(t, user.ID, foundUser.ID)
 	assert.Equal(t, user.Name, foundUser.Name)
 	assert.Equal(t, user.Email, foundUser.Email)
 

@@ -19,6 +19,7 @@ func NewNoOpCache() thing.CacheClient {
 }
 
 func (noOpCache) Get(ctx context.Context, key string) (string, error) { return "", common.ErrNotFound }
+
 func (noOpCache) Set(ctx context.Context, key string, value string, expiration time.Duration) error {
 	return nil
 }
