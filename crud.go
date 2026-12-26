@@ -26,6 +26,29 @@ const (
 
 // --- Core Internal CRUD & Fetching Logic ---
 
+func quoteIdentifier(dialect, ident string) string {
+	if dialect == "mysql" {
+		return "`" + ident + "`"
+	}
+	return `"` + ident + `"`
+}
+
+func deduplicateInt64s(ids []int64) []int64 {
+	if len(ids) <= 1 {
+		return ids
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 // fetchModelsByIDsInternal is the core logic for fetching models by their primary keys,
 // handling cache checks, database queries for misses, and caching results.
 // It requires the concrete modelType to instantiate objects and slices correctly.
@@ -82,6 +105,8 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 	}
 
 	// 3. Fetch missing models from database (in batches if needed)
+	missingIDs = deduplicateInt64s(missingIDs)
+	quotedPK := quoteIdentifier(db.DialectName(), modelInfo.PkName)
 	for i := 0; i < len(missingIDs); i += ByIDBatchSize {
 		end := i + ByIDBatchSize
 		if end > len(missingIDs) {
@@ -107,9 +132,9 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 		}
 
 		// Build and execute query
-		query := fmt.Sprintf("%s WHERE \"%s\" IN (%s)",
+		query := fmt.Sprintf("%s WHERE %s IN (%s)",
 			db.Builder().BuildSelectSQL(modelInfo.TableName, modelInfo.Columns), // Use db.Builder()
-			modelInfo.PkName,
+			quotedPK,
 			placeholders)
 
 		// Create a slice of the concrete type (not pointer) for scanning
@@ -118,9 +143,8 @@ func fetchModelsByIDsInternal(ctx context.Context, cache CacheClient, db DBAdapt
 
 		err := db.Select(ctx, sliceVal.Addr().Interface(), query, args...)
 		if err != nil {
-			// Log error but continue processing potentially found results
-			log.Errorf("fetching batch %v-%v for type %s: %v", i, end-1, modelInfo.TableName, err)
-			continue // Continue to next batch if any
+			log.Errorf("fetching batch [%d:%d] (%d ids) for %s failed: %v", i, end, len(batchIDs), modelInfo.TableName, err)
+			return nil, fmt.Errorf("fetch %s batch [%d:%d] (%d ids) failed: %w", modelInfo.TableName, i, end, len(batchIDs), err)
 		}
 
 		// Add fetched models to result map and cache them
@@ -860,7 +884,7 @@ func (t *Thing[T]) ByIDs(ids []int64, preloads ...string) (map[int64]T, error) {
 	if len(preloads) > 0 && len(resultsSliceForPreload) > 0 {
 		for _, preloadName := range preloads {
 			if preloadErr := t.preloadRelations(t.ctx, resultsSliceForPreload, preloadName); preloadErr != nil {
-				log.Warnf("ByIDs: failed to apply preload '%s': %v", preloadName, preloadErr)
+				return nil, fmt.Errorf("ByIDs preload %s failed: %w", preloadName, preloadErr)
 			}
 		}
 	}

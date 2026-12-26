@@ -216,6 +216,8 @@ err = users.DeleteMany(batch)
 
 优先使用 `ByID` / `ByIDs` 读取实体。它们是模型缓存的主路径，比散落的 `SELECT *` 更容易复用缓存。
 
+错误语义：`ByID` 仅在记录确实不存在时返回 `common.ErrNotFound`；`ByIDs` 会正常省略不存在的 ID。当数据库批量读取（含任意后续批次）或 `Preload` 失败时，`ByID`、`ByIDs`、`Fetch` 和关联加载会立即向上传播可 `errors.Is`/`errors.As` 的包装错误，不返回残缺结果或空列表，也不对失败或未执行的批次写入负缓存（`NoneResult`）。缓存读取错误仍按降级处理并回退数据库；错误日志仅记录表名、批次范围与 ID 数量，不输出原始参数值。
+
 `SaveMany` 和 `DeleteMany` 保持普通 Thing 写入的生命周期行为，但会把数据库写入合并到一个事务里。模型缓存和 query cache 只会在事务提交后更新或失效。
 
 ## 事务

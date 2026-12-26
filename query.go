@@ -454,10 +454,7 @@ func (cr *CachedResult[T]) _fetch_data() ([]int64, error) {
 			// Get models for these IDs to check KeepItem()
 			models, modelsErr := cr.thing.ByIDs(batchIDs)
 			if modelsErr != nil {
-				log.Warnf("failed to fetch models for IDs: %v", modelsErr)
-				// Continue with next batch
-				currentOffset += len(batchIDs)
-				continue
+				return nil, fmt.Errorf("failed to fetch models for IDs: %w", modelsErr)
 			}
 
 			// Filter models based on KeepItem()
@@ -631,21 +628,7 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 		// Pass preloads from the query params to ByIDs to support relationship loading
 		models, err := cr.thing.ByIDs(idsToCheck, cr.params.Preloads...)
 		if err != nil {
-			log.Warnf("fetch iteration ByIDs failed: %v", err)
-
-			// If fetching from cache failed, invalidate cache
-			if fetchSource == "Cache" && !cacheInvalidated {
-				_ = cr.invalidateCache()
-				cacheInvalidated = true
-
-				// Skip this batch and continue
-				nextFetchOffset += len(idsToCheck)
-				continue
-			}
-
-			nextFetchOffset += len(idsToCheck) // Still advance offset.
-			nextFetchLimit = remainingNeeded   // Set next limit to remaining need
-			continue
+			return nil, fmt.Errorf("failed to fetch models for query: %w", err)
 		}
 
 		// Flag to track if any issue was found with cached IDs

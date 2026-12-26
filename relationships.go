@@ -437,9 +437,7 @@ func (t *Thing[T]) preloadHasMany(ctx context.Context, resultsVal reflect.Value,
 		}
 		relatedModelsMap, err = fetchModelsByIDsInternal(ctx, t.cache, t.db, relatedInfo, relatedPtrType, relatedIDs)
 		if err != nil {
-			// Log error but proceed to map any models that might have been fetched from cache before the error
-			log.Warnf("error during fetchModelsByIDsInternal for %s: %v", relatedModelType.Name(), err)
-			// return fmt.Errorf("failed to fetch related %s models using internal helper: %w", relatedModelType.Name(), err)
+			return fmt.Errorf("failed to fetch related %s models: %w", relatedModelType.Name(), err)
 		}
 		log.Debugf("successfully fetched/retrieved %d related %s models from internal helper", len(relatedModelsMap), relatedModelType.Name())
 	} else {
