@@ -95,6 +95,18 @@ func makeNewUsers(prefix string, n int) []*User {
 	return out
 }
 
+func (d *batchCountingDB) assertPreparedBatch(t *testing.T, size int) {
+	t.Helper()
+	if size < 2 {
+		return
+	}
+	d.mu.Lock()
+	prepares, executions := d.prepares, d.preparedExecs
+	d.mu.Unlock()
+	assert.Equal(t, 1, prepares, "reuse a single prepared insert per batch")
+	assert.Equal(t, size, executions, "execute each insert through the prepared statement")
+}
+
 func TestSaveManyPreparedInsert_SQLCountsAndMetrics(t *testing.T) {
 	for _, n := range []int{1, 100, 1000} {
 		t.Run(fmt.Sprintf("standalone_n=%d", n), func(t *testing.T) {
@@ -116,6 +128,7 @@ func TestSaveManyPreparedInsert_SQLCountsAndMetrics(t *testing.T) {
 				n, txs, execs, sel, gets, execs+sel+gets, elapsed)
 
 			assert.Equal(t, 1, txs)
+			db.assertPreparedBatch(t, n)
 			assert.Equal(t, n, execs, "exact per-row INSERT avoids unguaranteed RETURNING row order")
 			assert.Equal(t, 0, sel)
 
@@ -153,6 +166,7 @@ func TestSaveManyPreparedInsert_SQLCountsAndMetrics(t *testing.T) {
 				n, txs, execs, sel, gets, execs+sel+gets, elapsed)
 
 			assert.Equal(t, 1, txs)
+			db.assertPreparedBatch(t, n)
 			assert.Equal(t, n, execs)
 			assert.Equal(t, 0, sel)
 		})

@@ -26,6 +26,8 @@ type faultInjectDB struct {
 	selectCalls     int
 	getCalls        int
 	execCalls       int
+	prepares        int
+	preparedExecs   int
 	failOnSelectNum int // 1-based; 0 means disabled
 	selectErr       error
 	onSelect        func(query string, args []interface{})
@@ -39,6 +41,8 @@ func (d *faultInjectDB) reset() {
 	d.selectCalls = 0
 	d.getCalls = 0
 	d.execCalls = 0
+	d.prepares = 0
+	d.preparedExecs = 0
 	d.failOnSelectNum = 0
 	d.selectErr = nil
 }
@@ -162,9 +166,13 @@ func (t *faultInjectTx) PrepareExec(ctx context.Context, query string) (func(con
 	if err != nil {
 		return nil, nil, err
 	}
+	t.parent.mu.Lock()
+	t.parent.prepares++
+	t.parent.mu.Unlock()
 	wrapped := func(execCtx context.Context, args ...interface{}) (sql.Result, error) {
 		t.parent.mu.Lock()
 		t.parent.execCalls++
+		t.parent.preparedExecs++
 		cb := t.parent.onExec
 		t.parent.mu.Unlock()
 		if cb != nil {

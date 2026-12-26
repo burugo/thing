@@ -286,6 +286,8 @@ func TestThing_DeleteManyRollsBackWhenItemMissing(t *testing.T) {
 	err := th.DeleteMany([]*User{alice, missing})
 	assert.ErrorIs(t, err, common.ErrNotFound)
 
+	// Check the rolled-back row in SQLite even if the pre-delete model is cached.
+	require.NoError(t, th.ClearCacheByID(context.Background(), alice.ID))
 	found, err := th.ByID(alice.ID)
 	require.NoError(t, err)
 	assert.Equal(t, alice.ID, found.ID)
@@ -302,6 +304,8 @@ func TestThing_DeleteManyRejectsNilAndRollsBack(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "item 1")
 
+	// Check the rolled-back row in SQLite even if the pre-delete model is cached.
+	require.NoError(t, th.ClearCacheByID(context.Background(), alice.ID))
 	found, err := th.ByID(alice.ID)
 	require.NoError(t, err)
 	assert.Equal(t, alice.ID, found.ID)
