@@ -21,8 +21,17 @@ import (
 
 // --- Constants used internally ---
 const (
-	ByIDBatchSize = 100 // Size of batches for fetching by ID from DB
+	ByIDBatchSize           = 100   // Size of batches for fetching by ID from DB
+	maxBatchInsertRows      = 500   // Upper bound on rows per multi-row INSERT
+	sqliteMaxInsertParams   = 999   // Safe parameter limit across SQLite builds
+	postgresMaxInsertParams = 60000 // Safe below PostgreSQL's 65535 parameter limit
 )
+
+// batchInsertSQLBuilder is an optional internal interface implemented by
+// sqlbuilder.SQLBuilder so the public SQLBuilder interface stays backwards compatible.
+type batchInsertSQLBuilder interface {
+	BuildBatchInsertSQL(tableName string, columns []string, rowCount int) string
+}
 
 // Unexported test hooks; nil in production.
 var (
@@ -739,22 +748,208 @@ func (t *Thing[T]) Save(value T) error {
 	return t.saveInternal(t.ctx, value) // value is already *User (T)
 }
 
+func (t *Thing[T]) batchInsertMaxParams() (int, bool) {
+	switch t.db.DialectName() {
+	case "sqlite":
+		return sqliteMaxInsertParams, true
+	case "postgres":
+		return postgresMaxInsertParams, true
+	default:
+		return 0, false
+	}
+}
+
+func (t *Thing[T]) insertColumnsForModel() (cols []string, fields []string, addNowUpdatedAt bool) {
+	cols = make([]string, 0, len(t.info.Fields))
+	fields = make([]string, 0, len(t.info.Fields))
+	for _, fieldName := range t.info.Fields {
+		colName := t.info.FieldToColumnMap[fieldName]
+		if colName == t.info.PkName {
+			continue
+		}
+		cols = append(cols, colName)
+		fields = append(fields, fieldName)
+	}
+	if updatedAtCol, ok := t.info.FieldToColumnMap["UpdatedAt"]; ok && !slices.Contains(cols, updatedAtCol) {
+		cols = append(cols, updatedAtCol)
+		fields = append(fields, "UpdatedAt")
+		addNowUpdatedAt = true
+	}
+	return cols, fields, addNowUpdatedAt
+}
+
+func isNewNonNilModel[T Model](value T) bool {
+	rv := reflect.ValueOf(value)
+	return rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() && value.GetID() == 0
+}
+
+func (t *Thing[T]) saveNewBatchWithExecutor(ctx context.Context, executor sqlExecutor, values []T, startIdx int) ([]saveMutation[T], error) {
+	maxParams, ok := t.batchInsertMaxParams()
+	if !ok {
+		return nil, errors.New("dialect does not support batch insert returning")
+	}
+	builder, ok := t.db.Builder().(batchInsertSQLBuilder)
+	if !ok {
+		return nil, errors.New("sql builder does not support batch insert")
+	}
+	cols, fields, addNowUpdatedAt := t.insertColumnsForModel()
+	if len(cols) == 0 {
+		return nil, errors.New("no columns to insert")
+	}
+
+	chunkSize := maxBatchInsertRows
+	if byParams := maxParams / len(cols); byParams < chunkSize {
+		chunkSize = byParams
+	}
+	if chunkSize < 1 {
+		chunkSize = 1
+	}
+
+	now := time.Now().Round(0)
+	quotedPK := quoteIdentifier(t.db.DialectName(), t.info.PkName)
+	mutations := make([]saveMutation[T], 0, len(values))
+
+	for offset := 0; offset < len(values); offset += chunkSize {
+		end := offset + chunkSize
+		if end > len(values) {
+			end = len(values)
+		}
+		chunk := values[offset:end]
+		args := make([]interface{}, 0, len(chunk)*len(cols))
+
+		for j, item := range chunk {
+			globalIdx := startIdx + offset + j
+			rv := reflect.ValueOf(item)
+			if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
+				return nil, fmt.Errorf("SaveMany item %d failed: value must be a non-nil pointer", globalIdx)
+			}
+			setNewRecordFlagIfBaseModel(item, true)
+			if err := triggerEvent(ctx, EventTypeBeforeSave, item, nil); err != nil {
+				return nil, fmt.Errorf("SaveMany item %d failed: BeforeSave hook failed: %w", globalIdx, err)
+			}
+			if err := triggerEvent(ctx, EventTypeBeforeCreate, item, nil); err != nil {
+				return nil, fmt.Errorf("SaveMany item %d failed: BeforeCreate hook failed: %w", globalIdx, err)
+			}
+			setCreatedAtTimestamp(item, now)
+			setUpdatedAtTimestamp(item, now)
+
+			elem := rv.Elem()
+			for k, fieldName := range fields {
+				fv := elem.FieldByName(fieldName)
+				if !fv.IsValid() {
+					if addNowUpdatedAt && k == len(fields)-1 {
+						args = append(args, now)
+						continue
+					}
+					return nil, fmt.Errorf("SaveMany item %d failed: field %s not found in model", globalIdx, fieldName)
+				}
+				args = append(args, fv.Interface())
+			}
+		}
+
+		batchSQL := builder.BuildBatchInsertSQL(t.info.TableName, cols, len(chunk))
+		returningSQL := fmt.Sprintf("%s RETURNING %s", batchSQL, quotedPK)
+		var returnedIDs []int64
+		if err := executor.Select(ctx, &returnedIDs, returningSQL, args...); err != nil {
+			log.Errorf("batch insert [%d:%d] (%d rows) for %s failed: %v", startIdx+offset, startIdx+end, len(chunk), t.info.TableName, err)
+			return nil, fmt.Errorf("SaveMany batch insert [%d:%d] (%d rows) failed: %w", startIdx+offset, startIdx+end, len(chunk), err)
+		}
+		if len(returnedIDs) != len(chunk) {
+			return nil, fmt.Errorf("SaveMany batch insert [%d:%d] returned %d ids for %d rows", startIdx+offset, startIdx+end, len(returnedIDs), len(chunk))
+		}
+
+		for j, item := range chunk {
+			rv := reflect.ValueOf(item)
+			if rv.IsValid() && rv.Elem().FieldByName("ID").CanSet() {
+				if setter, ok := any(item).(interface{ SetID(int64) }); ok {
+					setter.SetID(returnedIDs[j])
+				}
+				setNewRecordFlagIfBaseModel(item, false)
+			}
+			mutations = append(mutations, saveMutation[T]{
+				value:   item,
+				isNew:   true,
+				applied: true,
+			})
+		}
+	}
+	return mutations, nil
+}
+
+func (t *Thing[T]) canBatchInsert() bool {
+	if _, ok := t.batchInsertMaxParams(); !ok {
+		return false
+	}
+	_, ok := t.db.Builder().(batchInsertSQLBuilder)
+	return ok
+}
+
+func (t *Thing[T]) saveManyWithExecutor(ctx context.Context, executor sqlExecutor, values []T, beforeItem func(T), afterMutation func(saveMutation[T])) ([]saveMutation[T], error) {
+	canBatch := t.canBatchInsert()
+	mutations := make([]saveMutation[T], 0, len(values))
+	for i := 0; i < len(values); {
+		if canBatch && isNewNonNilModel(values[i]) {
+			end := i + 1
+			for end < len(values) && isNewNonNilModel(values[end]) {
+				end++
+			}
+			if end-i > 1 {
+				batchMuts, err := t.saveNewBatchWithExecutor(ctx, executor, values[i:end], i)
+				if err != nil {
+					return nil, err
+				}
+				for _, m := range batchMuts {
+					if afterMutation != nil {
+						afterMutation(m)
+					}
+					mutations = append(mutations, m)
+				}
+				i = end
+				continue
+			}
+		}
+
+		value := values[i]
+		if beforeItem != nil {
+			beforeItem(value)
+		}
+		mutation, err := t.saveWithExecutor(ctx, executor, value, true)
+		if err != nil {
+			return nil, fmt.Errorf("SaveMany item %d failed: %w", i, err)
+		}
+		if mutation.applied {
+			if afterMutation != nil {
+				afterMutation(mutation)
+			}
+			mutations = append(mutations, mutation)
+		}
+		i++
+	}
+	return mutations, nil
+}
+
 // SaveMany creates or updates records in a single database transaction.
+// On SQLite and PostgreSQL, contiguous new records are inserted in multi-row
+// INSERT ... RETURNING batches while preserving hook order and exact ID mapping.
 // Model and query caches are updated only after the transaction commits.
 func (t *Thing[T]) SaveMany(values []T) error {
 	if len(values) == 0 {
 		return nil
 	}
-	if t.inTransaction() {
-		for i, value := range values {
-			if err := t.Save(value); err != nil {
-				return fmt.Errorf("SaveMany item %d failed: %w", i, err)
-			}
-		}
-		return nil
-	}
 	if t.db == nil || t.cache == nil {
 		return errors.New("thing not properly initialized with DBAdapter and CacheClient")
+	}
+	if t.inTransaction() {
+		t.txSession.ensureTableWrite(t.info.TableName)
+		_, err := t.saveManyWithExecutor(t.ctx, t.txExecutor(), values, func(value T) {
+			rv := reflect.ValueOf(value)
+			if rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() && value.GetID() != 0 {
+				t.txSession.acquireWriteToken(generateCacheKey(t.info.TableName, value.GetID()))
+			}
+		}, func(mutation saveMutation[T]) {
+			t.registerTxSave(mutation)
+		})
+		return err
 	}
 
 	tx, err := t.db.BeginTx(t.ctx, nil)
@@ -776,28 +971,24 @@ func (t *Thing[T]) SaveMany(values []T) error {
 		}
 	}()
 
-	mutations := make([]saveMutation[T], 0, len(values))
 	modelActions := make(map[string]saveMutation[T], len(values))
-	for i, value := range values {
+	mutations, err := t.saveManyWithExecutor(t.ctx, tx, values, func(value T) {
 		rv := reflect.ValueOf(value)
-		if rv.Kind() == reflect.Pointer && !rv.IsNil() && value.GetID() != 0 {
+		if rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() && value.GetID() != 0 {
 			cacheKey := generateCacheKey(t.info.TableName, value.GetID())
 			if _, ok := writeTokens[cacheKey]; !ok {
 				writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(cacheKey)
 			}
 		}
-		mutation, err := t.saveWithExecutor(t.ctx, tx, value, true)
-		if err != nil {
-			return fmt.Errorf("SaveMany item %d failed: %w", i, err)
+	}, func(mutation saveMutation[T]) {
+		cacheKey := generateCacheKey(t.info.TableName, mutation.value.GetID())
+		if _, ok := writeTokens[cacheKey]; !ok {
+			writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(cacheKey)
 		}
-		if mutation.applied {
-			cacheKey := generateCacheKey(t.info.TableName, mutation.value.GetID())
-			if _, ok := writeTokens[cacheKey]; !ok {
-				writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(cacheKey)
-			}
-			mutations = append(mutations, mutation)
-			modelActions[cacheKey] = mutation
-		}
+		modelActions[cacheKey] = mutation
+	})
+	if err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {

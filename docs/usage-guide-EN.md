@@ -218,7 +218,7 @@ Prefer `ByID` and `ByIDs` for entity reads. They are the main model-cache path a
 
 Error semantics: `ByID` returns `common.ErrNotFound` only when a record truly does not exist, and `ByIDs` omits genuinely missing IDs. If any database batch read (including subsequent batches) or `Preload` fails, `ByID`, `ByIDs`, `Fetch`, and relation loading return a wrapped error compatible with `errors.Is`/`errors.As` instead of partial maps or empty lists, and never write negative-cache (`NoneResult`) markers for failed or unexecuted batches. Cache read errors still degrade softly to the database, and error logs record table name, batch range, and ID count without raw parameter values.
 
-`SaveMany` and `DeleteMany` keep the normal Thing lifecycle behavior, but group the database writes into one transaction. Model and query caches are updated only after the transaction commits.
+`SaveMany` and `DeleteMany` keep the normal Thing lifecycle behavior, but group the database writes into one transaction. Model and query caches are updated only after the transaction commits. On SQLite and PostgreSQL, `SaveMany` groups contiguous new records into multi-row `INSERT ... RETURNING` batches respecting dialect parameter limits (SQLite 999 / PostgreSQL 60000, capped at 500 rows per batch) and maps returned primary keys exactly without assuming contiguous IDs; MySQL and other dialects fall back to single-row inserts inside the transaction. Mixed creates and updates preserve input order and hook semantics.
 
 ## Transactions
 

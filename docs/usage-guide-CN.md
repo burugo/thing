@@ -218,7 +218,7 @@ err = users.DeleteMany(batch)
 
 错误语义：`ByID` 仅在记录确实不存在时返回 `common.ErrNotFound`；`ByIDs` 会正常省略不存在的 ID。当数据库批量读取（含任意后续批次）或 `Preload` 失败时，`ByID`、`ByIDs`、`Fetch` 和关联加载会立即向上传播可 `errors.Is`/`errors.As` 的包装错误，不返回残缺结果或空列表，也不对失败或未执行的批次写入负缓存（`NoneResult`）。缓存读取错误仍按降级处理并回退数据库；错误日志仅记录表名、批次范围与 ID 数量，不输出原始参数值。
 
-`SaveMany` 和 `DeleteMany` 保持普通 Thing 写入的生命周期行为，但会把数据库写入合并到一个事务里。模型缓存和 query cache 只会在事务提交后更新或失效。
+`SaveMany` 和 `DeleteMany` 保持普通 Thing 写入的生命周期行为，但会把数据库写入合并到一个事务里。模型缓存和 query cache 只会在事务提交后更新或失效。在 SQLite 和 PostgreSQL 下，`SaveMany` 会将连续的新记录按方言参数上限（SQLite 999 / PostgreSQL 60000，单批最多 500 行）合并为多行 `INSERT ... RETURNING` 并逐行精确回填主键（不假定 ID 连续）；MySQL 及其他方言回退为事务内单行插入，混合增改仍严格保持原有顺序与 Hook 语义。
 
 ## 事务
 
