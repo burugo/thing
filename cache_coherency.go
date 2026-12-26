@@ -37,6 +37,28 @@ type modelWriteToken struct {
 	tableInvActive int64
 }
 
+// A batch or transaction owns one token per key until its last mutation
+// is published. Rollback and early returns release all unconsumed tokens.
+type modelWriteTokens map[string]modelWriteToken
+
+func (tokens modelWriteTokens) acquire(tableName, key string) {
+	if _, held := tokens[key]; !held {
+		tokens[key] = globalModelCacheGuard.beginWrite(tableName, key)
+	}
+}
+
+func (tokens modelWriteTokens) take(key string) (modelWriteToken, bool) {
+	token, held := tokens[key]
+	delete(tokens, key)
+	return token, held
+}
+
+func (tokens modelWriteTokens) releaseRemaining() {
+	for key := range tokens {
+		globalModelCacheGuard.abortWrite(key)
+	}
+}
+
 func (g *modelCacheGuard) beginWrite(tableName, cacheKey string) modelWriteToken {
 	tableInvEpoch, tableInvActive := globalTableCacheGuard.snapshotModelInvalidation(tableName)
 	s := g.stripeFor(cacheKey)
@@ -195,12 +217,6 @@ func (g *tableCacheGuard) endTableWrite(tableName string) {
 	st.active.Add(-1)
 }
 
-func (g *tableCacheGuard) abortTableWrite(tableName string) {
-	st := g.stateFor(tableName)
-	st.epoch.Add(1)
-	st.active.Add(-1)
-}
-
 func (g *tableCacheGuard) beginTableModelInvalidation(tableName string) {
 	st := g.stateFor(tableName)
 	st.modelInvActive.Add(1)
@@ -208,12 +224,6 @@ func (g *tableCacheGuard) beginTableModelInvalidation(tableName string) {
 }
 
 func (g *tableCacheGuard) endTableModelInvalidation(tableName string) {
-	st := g.stateFor(tableName)
-	st.modelInvEpoch.Add(1)
-	st.modelInvActive.Add(-1)
-}
-
-func (g *tableCacheGuard) abortTableModelInvalidation(tableName string) {
 	st := g.stateFor(tableName)
 	st.modelInvEpoch.Add(1)
 	st.modelInvActive.Add(-1)
