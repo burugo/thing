@@ -1,6 +1,7 @@
 package thing_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -367,4 +368,29 @@ func TestThing_Query(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, len(bobOrdered))
 	assert.Equal(t, "Bob", bobOrdered[0].Name)
+}
+
+func TestSaveAfterBeforeSavePanicStillWarmsCache(t *testing.T) {
+	db, cleanup := setupSaveManyBatchDB(t, false)
+	defer cleanup()
+	users, err := thing.Use[*User]()
+	require.NoError(t, err)
+	user := &User{Name: "original"}
+	require.NoError(t, users.Save(user))
+
+	fail := func(context.Context, thing.EventType, any, any) error { panic("before save") }
+	require.PanicsWithValue(t, "before save", func() {
+		thing.RegisterListener(thing.EventTypeBeforeSave, fail)
+		defer thing.UnregisterListener(thing.EventTypeBeforeSave, fail)
+		_ = users.Save(user)
+	})
+
+	user.Name = "updated"
+	require.NoError(t, users.Save(user))
+	db.resetAll()
+	got, err := users.ByID(user.ID)
+	require.NoError(t, err)
+	require.Equal(t, "updated", got.Name)
+	selects, gets, _ := db.counts()
+	require.Zero(t, selects+gets, "a recovered hook panic must not disable model cache writes")
 }

@@ -337,27 +337,24 @@ func (t *Thing[T]) saveInternal(ctx context.Context, value T) error {
 	} else {
 		token.tableInvEpoch, token.tableInvActive = globalTableCacheGuard.snapshotModelInvalidation(t.info.TableName)
 	}
+	// A hook can panic before the model cache takes ownership of the token.
+	defer globalTableCacheGuard.endTableWrite(t.info.TableName)
+	pending := hasToken
+	defer func() {
+		if pending {
+			globalModelCacheGuard.abortWrite(cacheKey)
+		}
+	}()
 	mutation, err := t.saveWithExecutor(ctx, t.db, value, false)
-	if err != nil {
-		if hasToken {
-			globalModelCacheGuard.abortWrite(cacheKey)
-		}
-		globalTableCacheGuard.abortTableWrite(t.info.TableName)
+	if err != nil || !mutation.applied {
 		return err
-	}
-	if !mutation.applied {
-		if hasToken {
-			globalModelCacheGuard.abortWrite(cacheKey)
-		}
-		globalTableCacheGuard.abortTableWrite(t.info.TableName)
-		return nil
 	}
 	if testHookAfterSaveDBBeforeFinalize != nil {
 		testHookAfterSaveDBBeforeFinalize(ctx, t.info.TableName)
 	}
 	safeCreate := !hasToken && globalTableCacheGuard.isCleanSingleWriter(t.info.TableName, tableStartEpoch)
-	defer globalTableCacheGuard.endTableWrite(t.info.TableName)
 	globalTableCacheGuard.barrierBeforeInvalidate(t.info.TableName)
+	pending = false
 	t.applySaveModelCache(ctx, mutation, cacheKey, token, hasToken, safeCreate)
 	t.invalidateAndTriggerSaveHooks(ctx, mutation)
 	return nil
