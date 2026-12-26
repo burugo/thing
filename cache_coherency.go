@@ -28,12 +28,26 @@ func (g *modelCacheGuard) stripeFor(key string) *modelCacheStripe {
 	return &g.stripes[h.Sum64()&(modelCacheStripeCount-1)]
 }
 
-func (g *modelCacheGuard) beginWrite(cacheKey string) uint64 {
+// modelWriteToken captures both per-key stripe state and table-level model
+// invalidation state at write start so delayed post-commit writebacks cannot
+// overwrite newer table-level invalidations (tx.Touch / InvalidateTableCaches).
+type modelWriteToken struct {
+	stripeEpoch    uint64
+	tableInvEpoch  uint64
+	tableInvActive int64
+}
+
+func (g *modelCacheGuard) beginWrite(tableName, cacheKey string) modelWriteToken {
+	tableInvEpoch, tableInvActive := globalTableCacheGuard.snapshotModelInvalidation(tableName)
 	s := g.stripeFor(cacheKey)
 	s.mu.Lock()
 	s.epoch++
 	s.active++
-	token := s.epoch
+	token := modelWriteToken{
+		stripeEpoch:    s.epoch,
+		tableInvEpoch:  tableInvEpoch,
+		tableInvActive: tableInvActive,
+	}
 	s.mu.Unlock()
 	return token
 }
@@ -47,22 +61,34 @@ func (g *modelCacheGuard) abortWrite(cacheKey string) {
 }
 
 // finalizeWrite finishes a model write. When hasToken is true, writeThrough runs
-// only if no other writer touched the stripe since beginWrite. When hasToken is
-// false (create where ID was unknown before INSERT), writeThrough runs only if
-// safeCreate is true and the stripe has no active writer. Otherwise invalidate
-// runs so a stale value cannot overwrite a newer commit or deletion.
-func (g *modelCacheGuard) finalizeWrite(cacheKey string, startEpoch uint64, hasToken bool, safeCreate bool, writeThrough func(), invalidate func()) {
+// only if no other writer touched the stripe and no table-level invalidation
+// overlapped since beginWrite. When hasToken is false (create where ID was
+// unknown before INSERT), writeThrough runs only if safeCreate is true, the
+// stripe has no active writer, and no table-level invalidation overlapped.
+// Otherwise invalidate runs so a stale value cannot overwrite a newer commit,
+// deletion, or table-level invalidation.
+//
+// Lock order: tableWriteState.modelInvMu.RLock -> modelCacheStripe.mu -> WithLock.
+func (g *modelCacheGuard) finalizeWrite(tableName, cacheKey string, token modelWriteToken, hasToken bool, safeCreate bool, writeThrough func(), invalidate func()) {
+	st := globalTableCacheGuard.stateFor(tableName)
+	st.modelInvMu.RLock()
+	defer st.modelInvMu.RUnlock()
+
 	s := g.stripeFor(cacheKey)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	tableClean := token.tableInvActive == 0 &&
+		st.modelInvActive.Load() == 0 &&
+		st.modelInvEpoch.Load() == token.tableInvEpoch
+
 	var safeToSet bool
 	if hasToken {
-		safeToSet = s.epoch == startEpoch && s.active == 1
+		safeToSet = tableClean && s.epoch == token.stripeEpoch && s.active == 1
 		s.epoch++
 		s.active--
 	} else {
-		safeToSet = safeCreate && s.active == 0
+		safeToSet = tableClean && safeCreate && s.active == 0
 		s.epoch++
 	}
 
@@ -96,37 +122,43 @@ func (g *modelCacheGuard) bumpKey(cacheKey string, fn func()) {
 	}
 }
 
-func (g *modelCacheGuard) snapshotRead(tableName, cacheKey string) (stripeEpoch uint64, stripeActive int64, tableInvEpoch uint64) {
+func (g *modelCacheGuard) snapshotRead(tableName, cacheKey string) (stripeEpoch uint64, stripeActive int64, tableInvEpoch uint64, tableInvActive int64) {
+	tableInvEpoch, tableInvActive = globalTableCacheGuard.snapshotModelInvalidation(tableName)
 	s := g.stripeFor(cacheKey)
 	s.mu.Lock()
 	stripeEpoch = s.epoch
 	stripeActive = s.active
 	s.mu.Unlock()
-	tableInvEpoch = globalTableCacheGuard.modelInvalidationEpoch(tableName)
-	return stripeEpoch, stripeActive, tableInvEpoch
+	return stripeEpoch, stripeActive, tableInvEpoch, tableInvActive
 }
 
-func (g *modelCacheGuard) tryBackfill(tableName, cacheKey string, snapStripeEpoch uint64, snapStripeActive int64, snapTableInvEpoch uint64, setFn func()) {
-	if snapStripeActive != 0 || setFn == nil {
+func (g *modelCacheGuard) tryBackfill(tableName, cacheKey string, snapStripeEpoch uint64, snapStripeActive int64, snapTableInvEpoch uint64, snapTableInvActive int64, setFn func()) {
+	if snapStripeActive != 0 || snapTableInvActive != 0 || setFn == nil {
 		return
 	}
+	st := globalTableCacheGuard.stateFor(tableName)
+	st.modelInvMu.RLock()
+	defer st.modelInvMu.RUnlock()
+
 	s := g.stripeFor(cacheKey)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active != 0 || s.epoch != snapStripeEpoch {
 		return
 	}
-	if globalTableCacheGuard.modelInvalidationEpoch(tableName) != snapTableInvEpoch {
+	if st.modelInvActive.Load() != 0 || st.modelInvEpoch.Load() != snapTableInvEpoch {
 		return
 	}
 	setFn()
 }
 
 type tableWriteState struct {
-	mu            sync.RWMutex
-	epoch         atomic.Uint64
-	active        atomic.Int64
-	modelInvEpoch atomic.Uint64
+	mu             sync.RWMutex
+	modelInvMu     sync.RWMutex
+	epoch          atomic.Uint64
+	active         atomic.Int64
+	modelInvEpoch  atomic.Uint64
+	modelInvActive atomic.Int64
 }
 
 // tableCacheGuard coordinates table-level query cache invalidations with query
@@ -169,16 +201,43 @@ func (g *tableCacheGuard) abortTableWrite(tableName string) {
 	st.active.Add(-1)
 }
 
-func (g *tableCacheGuard) bumpModelInvalidation(tableName string) {
+func (g *tableCacheGuard) beginTableModelInvalidation(tableName string) {
 	st := g.stateFor(tableName)
+	st.modelInvActive.Add(1)
 	st.modelInvEpoch.Add(1)
 }
 
-func (g *tableCacheGuard) modelInvalidationEpoch(tableName string) uint64 {
-	if v, ok := g.tables.Load(tableName); ok {
-		return v.(*tableWriteState).modelInvEpoch.Load()
+func (g *tableCacheGuard) endTableModelInvalidation(tableName string) {
+	st := g.stateFor(tableName)
+	st.modelInvEpoch.Add(1)
+	st.modelInvActive.Add(-1)
+}
+
+func (g *tableCacheGuard) abortTableModelInvalidation(tableName string) {
+	st := g.stateFor(tableName)
+	st.modelInvEpoch.Add(1)
+	st.modelInvActive.Add(-1)
+}
+
+// runTableModelInvalidation acquires the exclusive modelInvMu write lock (never
+// acquiring stripe.mu or WithLock), bumps modelInvEpoch, and runs fn (e.g. DeleteByPrefix)
+// so no concurrent SetModel or read backfill can interleave with table prefix deletion.
+func (g *tableCacheGuard) runTableModelInvalidation(tableName string, fn func()) {
+	st := g.stateFor(tableName)
+	st.modelInvMu.Lock()
+	defer st.modelInvMu.Unlock()
+	st.modelInvEpoch.Add(1)
+	if fn != nil {
+		fn()
 	}
-	return 0
+}
+
+func (g *tableCacheGuard) snapshotModelInvalidation(tableName string) (epoch uint64, active int64) {
+	if v, ok := g.tables.Load(tableName); ok {
+		st := v.(*tableWriteState)
+		return st.modelInvEpoch.Load(), st.modelInvActive.Load()
+	}
+	return 0, 0
 }
 
 func (g *tableCacheGuard) snapshotTable(tableName string) (epoch uint64, active int64) {

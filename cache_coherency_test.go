@@ -649,4 +649,213 @@ func TestCacheCoherency_DeterministicRaces(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, int64(4), got.LastSeq, "double-save late tx finalize must not regress 4 to 3")
 	})
+
+	t.Run("tx Touch invalidation vs delayed model writeback must not regress cache", func(t *testing.T) {
+		db, runs := setupCoherencyEnv(t)
+		u := &coherencyRun{LastSeq: 21}
+		require.NoError(t, runs.Save(u))
+
+		ctx := context.Background()
+		var rawErr error
+		testHookAfterTxCommit = func(hookCtx context.Context) {
+			testHookAfterTxCommit = nil
+			rawErr = Transaction(hookCtx, func(tx *TxSession) error {
+				_, e := tx.Exec(`UPDATE coherency_runs SET last_seq = 25 WHERE id = ?`, u.ID)
+				tx.Touch("coherency_runs")
+				return e
+			})
+		}
+
+		require.NoError(t, Transaction(ctx, func(tx *TxSession) error {
+			q, err := UseTx[*coherencyRun](tx)
+			if err != nil {
+				return err
+			}
+			u.LastSeq = 23
+			return q.Save(u)
+		}))
+		require.NoError(t, rawErr)
+
+		var disk int64
+		require.NoError(t, db.DB().QueryRow(`SELECT last_seq FROM coherency_runs WHERE id = ?`, u.ID).Scan(&disk))
+		got, err := runs.ByID(u.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(25), disk)
+		assert.Equal(t, disk, got.LastSeq, "delayed model writeback must not overwrite newer tx.Touch invalidation")
+	})
+
+	t.Run("tx Save vs direct InvalidateTableCaches must not regress cache", func(t *testing.T) {
+		db, runs := setupCoherencyEnv(t)
+		u := &coherencyRun{LastSeq: 21}
+		require.NoError(t, runs.Save(u))
+
+		ctx := context.Background()
+		var invErr error
+		testHookAfterTxCommit = func(hookCtx context.Context) {
+			testHookAfterTxCommit = nil
+			_, err := db.Exec(hookCtx, `UPDATE coherency_runs SET last_seq = 25 WHERE id = ?`, u.ID)
+			require.NoError(t, err)
+			invErr = InvalidateTableCaches(hookCtx, "coherency_runs")
+		}
+
+		require.NoError(t, Transaction(ctx, func(tx *TxSession) error {
+			q, err := UseTx[*coherencyRun](tx)
+			if err != nil {
+				return err
+			}
+			u.LastSeq = 23
+			return q.Save(u)
+		}))
+		require.NoError(t, invErr)
+
+		got, err := runs.ByID(u.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(25), got.LastSeq)
+	})
+
+	t.Run("non-tx Save update and create vs InvalidateTableCaches must not regress cache", func(t *testing.T) {
+		db, runs := setupCoherencyEnv(t)
+
+		// Update case
+		u := &coherencyRun{LastSeq: 1}
+		require.NoError(t, runs.Save(u))
+		testHookAfterSaveDBBeforeFinalize = func(hookCtx context.Context, tableName string) {
+			testHookAfterSaveDBBeforeFinalize = nil
+			_, err := db.Exec(hookCtx, `UPDATE coherency_runs SET last_seq = 10 WHERE id = ?`, u.ID)
+			require.NoError(t, err)
+			require.NoError(t, InvalidateTableCaches(hookCtx, tableName))
+		}
+		u.LastSeq = 2
+		require.NoError(t, runs.Save(u))
+		got, err := runs.ByID(u.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(10), got.LastSeq)
+
+		// Create case (ID unknown before INSERT)
+		created := &coherencyRun{LastSeq: 50}
+		testHookAfterSaveDBBeforeFinalize = func(hookCtx context.Context, tableName string) {
+			testHookAfterSaveDBBeforeFinalize = nil
+			_, err := db.Exec(hookCtx, `UPDATE coherency_runs SET last_seq = 99 WHERE id = ?`, created.ID)
+			require.NoError(t, err)
+			require.NoError(t, InvalidateTableCaches(hookCtx, tableName))
+		}
+		require.NoError(t, runs.Save(created))
+		gotCreated, err := runs.ByID(created.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(99), gotCreated.LastSeq)
+	})
+
+	t.Run("SaveMany vs tx Touch and mixed ORM Save with raw SQL Touch in same tx", func(t *testing.T) {
+		_, runs := setupCoherencyEnv(t)
+		ctx := context.Background()
+
+		// Same tx mixing ORM Save + raw SQL + Touch
+		u := &coherencyRun{LastSeq: 1}
+		require.NoError(t, runs.Save(u))
+		require.NoError(t, Transaction(ctx, func(tx *TxSession) error {
+			q, err := UseTx[*coherencyRun](tx)
+			require.NoError(t, err)
+			u.LastSeq = 2
+			require.NoError(t, q.Save(u))
+			_, err = tx.Exec(`UPDATE coherency_runs SET last_seq = 7 WHERE id = ?`, u.ID)
+			require.NoError(t, err)
+			tx.Touch("coherency_runs")
+			return nil
+		}))
+		got, err := runs.ByID(u.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(7), got.LastSeq)
+
+		// SaveMany vs Touch in concurrent tx
+		r2 := &coherencyRun{LastSeq: 10}
+		require.NoError(t, runs.Save(r2))
+		r2.LastSeq = 11
+		var touchErr error
+		testHookAfterTxCommit = func(hookCtx context.Context) {
+			testHookAfterTxCommit = nil
+			touchErr = Transaction(hookCtx, func(tx *TxSession) error {
+				_, e := tx.Exec(`UPDATE coherency_runs SET last_seq = 30 WHERE id = ?`, r2.ID)
+				tx.Touch("coherency_runs")
+				return e
+			})
+		}
+		require.NoError(t, Transaction(ctx, func(tx *TxSession) error {
+			q, err := UseTx[*coherencyRun](tx)
+			require.NoError(t, err)
+			return q.SaveMany([]*coherencyRun{r2})
+		}))
+		require.NoError(t, touchErr)
+		got2, err := runs.ByID(r2.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(30), got2.LastSeq)
+	})
+
+	t.Run("delayed read backfill vs tx Touch must not repopulate stale value", func(t *testing.T) {
+		_, runs := setupCoherencyEnv(t)
+		ctx := context.Background()
+		u := &coherencyRun{LastSeq: 11}
+		require.NoError(t, runs.Save(u))
+		require.NoError(t, runs.ClearCacheByID(ctx, u.ID))
+
+		readPaused := make(chan struct{})
+		readResume := make(chan struct{})
+		var hooked atomic.Bool
+		testHookBeforeBackfillCache = func(context.Context, string) {
+			if hooked.CompareAndSwap(false, true) {
+				close(readPaused)
+				<-readResume
+			}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := runs.ByID(u.ID)
+			assert.NoError(t, err)
+		}()
+
+		<-readPaused
+		require.NoError(t, Transaction(ctx, func(tx *TxSession) error {
+			_, e := tx.Exec(`UPDATE coherency_runs SET last_seq = 44 WHERE id = ?`, u.ID)
+			tx.Touch("coherency_runs")
+			return e
+		}))
+		close(readResume)
+		wg.Wait()
+
+		got, err := runs.ByID(u.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(44), got.LastSeq)
+	})
+
+	t.Run("rolled back tx Touch releases modelInvActive and distinct ID writes still warm cache", func(t *testing.T) {
+		_, runs := setupCoherencyEnv(t)
+		ctx := context.Background()
+
+		u1 := &coherencyRun{LastSeq: 1}
+		u2 := &coherencyRun{LastSeq: 2}
+		require.NoError(t, runs.Save(u1))
+		require.NoError(t, runs.Save(u2))
+
+		rbErr := errors.New("abort touch")
+		err := Transaction(ctx, func(tx *TxSession) error {
+			tx.Touch("coherency_runs")
+			return rbErr
+		})
+		require.ErrorIs(t, err, rbErr)
+
+		// After rollback, normal saves to distinct IDs on the same table must still
+		// warm the cache (modelInvActive == 0 and no cross-ID invalidation).
+		u1.LastSeq = 10
+		u2.LastSeq = 20
+		require.NoError(t, runs.Save(u1))
+		require.NoError(t, runs.Save(u2))
+
+		var cached1, cached2 coherencyRun
+		require.NoError(t, runs.cache.GetModel(ctx, generateCacheKey("coherency_runs", u1.ID), &cached1))
+		require.NoError(t, runs.cache.GetModel(ctx, generateCacheKey("coherency_runs", u2.ID), &cached2))
+		assert.Equal(t, int64(10), cached1.LastSeq)
+		assert.Equal(t, int64(20), cached2.LastSeq)
+	})
 }

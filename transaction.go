@@ -27,7 +27,7 @@ type txSnapshotKey struct {
 
 type txModelAction struct {
 	tableName string
-	apply     func(ctx context.Context, startEpoch uint64, hasToken bool) error
+	apply     func(ctx context.Context, token modelWriteToken, hasToken bool) error
 }
 
 // TxSession represents an active Thing-managed transaction. Use UseTx to obtain
@@ -42,7 +42,8 @@ type TxSession struct {
 	mu           sync.Mutex
 	finalizers   []func(context.Context) error
 	touched      map[string]struct{}
-	writeTokens  map[string]uint64
+	touchedInv   map[string]struct{}
+	writeTokens  map[string]modelWriteToken
 	tableWrites  map[string]uint64
 	modelActions map[string]txModelAction
 	snapshots    map[txSnapshotKey]interface{}
@@ -86,6 +87,13 @@ func (tx *TxSession) Touch(tableNames ...string) {
 		}
 		tx.touched[tableName] = struct{}{}
 		tx.ensureTableWriteLocked(tableName)
+		if tx.touchedInv == nil {
+			tx.touchedInv = make(map[string]struct{})
+		}
+		if _, ok := tx.touchedInv[tableName]; !ok {
+			tx.touchedInv[tableName] = struct{}{}
+			globalTableCacheGuard.beginTableModelInvalidation(tableName)
+		}
 		tx.clearTableSnapshotsLocked(tableName)
 	}
 }
@@ -251,22 +259,22 @@ func (tx *TxSession) ensureTableWrite(tableName string) {
 	tx.ensureTableWriteLocked(tableName)
 }
 
-func (tx *TxSession) acquireWriteToken(cacheKey string) {
+func (tx *TxSession) acquireWriteToken(tableName, cacheKey string) {
 	if cacheKey == "" {
 		return
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.writeTokens == nil {
-		tx.writeTokens = make(map[string]uint64)
+		tx.writeTokens = make(map[string]modelWriteToken)
 	}
 	if _, ok := tx.writeTokens[cacheKey]; ok {
 		return
 	}
-	tx.writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(cacheKey)
+	tx.writeTokens[cacheKey] = globalModelCacheGuard.beginWrite(tableName, cacheKey)
 }
 
-func (tx *TxSession) setModelAction(cacheKey, tableName string, apply func(ctx context.Context, startEpoch uint64, hasToken bool) error) {
+func (tx *TxSession) setModelAction(cacheKey, tableName string, apply func(ctx context.Context, token modelWriteToken, hasToken bool) error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	if tx.modelActions == nil {
@@ -284,8 +292,10 @@ func (tx *TxSession) abort() {
 	tx.aborted = true
 	tokens := tx.writeTokens
 	tables := tx.tableWrites
+	touchedInv := tx.touchedInv
 	tx.writeTokens = nil
 	tx.tableWrites = nil
+	tx.touchedInv = nil
 	tx.modelActions = nil
 	tx.finalizers = nil
 	tx.snapshots = nil
@@ -293,6 +303,9 @@ func (tx *TxSession) abort() {
 
 	for cacheKey := range tokens {
 		globalModelCacheGuard.abortWrite(cacheKey)
+	}
+	for tableName := range touchedInv {
+		globalTableCacheGuard.abortTableModelInvalidation(tableName)
 	}
 	for tableName := range tables {
 		globalTableCacheGuard.abortTableWrite(tableName)
@@ -314,9 +327,11 @@ func (tx *TxSession) finalize(ctx context.Context) error {
 	}
 	tokens := tx.writeTokens
 	tableWrites := tx.tableWrites
+	touchedInv := tx.touchedInv
 	modelActions := tx.modelActions
 	tx.writeTokens = nil
 	tx.tableWrites = nil
+	tx.touchedInv = nil
 	tx.modelActions = nil
 	tx.finalizers = nil
 	tx.snapshots = nil
@@ -338,6 +353,9 @@ func (tx *TxSession) finalize(ctx context.Context) error {
 		for cacheKey := range tokens {
 			globalModelCacheGuard.abortWrite(cacheKey)
 		}
+		for tableName := range touchedInv {
+			globalTableCacheGuard.endTableModelInvalidation(tableName)
+		}
 		for tableName := range tableWrites {
 			globalTableCacheGuard.endTableWrite(tableName)
 		}
@@ -345,9 +363,9 @@ func (tx *TxSession) finalize(ctx context.Context) error {
 
 	var firstErr error
 	for cacheKey, action := range modelActions {
-		startEpoch, hasToken := tokens[cacheKey]
+		token, hasToken := tokens[cacheKey]
 		delete(tokens, cacheKey)
-		if err := action.apply(ctx, startEpoch, hasToken); err != nil && firstErr == nil {
+		if err := action.apply(ctx, token, hasToken); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -473,9 +491,9 @@ func (t *Thing[T]) registerTxSave(mutation saveMutation[T]) {
 	}
 	t.txSession.ensureTableWrite(t.info.TableName)
 	cacheKey := generateCacheKey(t.info.TableName, mutation.value.GetID())
-	t.txSession.acquireWriteToken(cacheKey)
-	t.txSession.setModelAction(cacheKey, t.info.TableName, func(ctx context.Context, startEpoch uint64, hasToken bool) error {
-		t.applySaveModelCache(ctx, mutation, cacheKey, startEpoch, hasToken, false)
+	t.txSession.acquireWriteToken(t.info.TableName, cacheKey)
+	t.txSession.setModelAction(cacheKey, t.info.TableName, func(ctx context.Context, token modelWriteToken, hasToken bool) error {
+		t.applySaveModelCache(ctx, mutation, cacheKey, token, hasToken, false)
 		return nil
 	})
 	t.txSession.addFinalizer(func(ctx context.Context) error {
@@ -490,8 +508,8 @@ func (t *Thing[T]) registerTxDelete(value T) {
 	}
 	t.txSession.ensureTableWrite(t.info.TableName)
 	cacheKey := generateCacheKey(t.info.TableName, value.GetID())
-	t.txSession.acquireWriteToken(cacheKey)
-	t.txSession.setModelAction(cacheKey, t.info.TableName, func(ctx context.Context, _ uint64, hasToken bool) error {
+	t.txSession.acquireWriteToken(t.info.TableName, cacheKey)
+	t.txSession.setModelAction(cacheKey, t.info.TableName, func(ctx context.Context, _ modelWriteToken, hasToken bool) error {
 		return t.applyDeleteModelCache(ctx, cacheKey, hasToken)
 	})
 	t.txSession.addFinalizer(func(ctx context.Context) error {
@@ -524,7 +542,6 @@ func invalidateTableCachesWithCache(ctx context.Context, cacheClient CacheClient
 	globalTableCacheGuard.beginTableWrite(tableName)
 	defer globalTableCacheGuard.endTableWrite(tableName)
 	globalTableCacheGuard.barrierBeforeInvalidate(tableName)
-	globalTableCacheGuard.bumpModelInvalidation(tableName)
 	var firstErr error
 	keys := cache.GlobalCacheIndex.GetQueryKeysForTable(tableName)
 	locker := cache.GlobalCacheKeyLocker
@@ -538,10 +555,12 @@ func invalidateTableCachesWithCache(ctx context.Context, cacheClient CacheClient
 		}
 		locker.Unlock(key)
 	}
-	if deleter, ok := cacheClient.(tablePrefixDeleter); ok {
-		if err := deleter.DeleteByPrefix(ctx, tableName+":"); err != nil && firstErr == nil {
-			firstErr = err
+	globalTableCacheGuard.runTableModelInvalidation(tableName, func() {
+		if deleter, ok := cacheClient.(tablePrefixDeleter); ok {
+			if err := deleter.DeleteByPrefix(ctx, tableName+":"); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-	}
+	})
 	return firstErr
 }
