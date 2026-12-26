@@ -19,6 +19,16 @@ For detailed usage, model tags, relationships, cache-friendly query patterns, an
 go get github.com/burugo/thing
 ```
 
+## Coding Agent Skill
+
+Install the [Thing ORM skill](skills/thing-orm/SKILL.md) to help your coding agent design cache-friendly queries, review transaction boundaries, and diagnose performance issues.
+
+```bash
+npx skills add burugo/thing --skill thing-orm
+```
+
+Try asking your agent, “Use the thing-orm skill to review this list endpoint for N+1 queries and check whether it reuses cached models.”
+
 ## Quick Start
 
 ```go
