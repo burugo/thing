@@ -46,6 +46,7 @@ func toInternalQueryParams(p QueryParams) types.QueryParams {
 type CachedResult[T Model] struct {
 	thing          *Thing[T]
 	params         QueryParams
+	loadedEpoch    uint64
 	cachedIDs      []int64
 	cachedCount    int64
 	hasLoadedIDs   bool
@@ -61,6 +62,25 @@ type CachedResult[T Model] struct {
 	listKey         string
 	countKey        string
 	preciseCountKey string
+}
+
+// The shared list cache is invalidated on writes. A reused query also
+// holds local IDs and counts, including positions before the current page.
+func (cr *CachedResult[T]) refreshLoadedState() {
+	epoch, _ := globalTableCacheGuard.snapshotTable(cr.thing.info.TableName)
+	if cr.loadedEpoch != epoch {
+		cr.resetLoadedState()
+		cr.loadedEpoch = epoch
+	}
+}
+
+func (cr *CachedResult[T]) resetLoadedState() {
+	cr.hasLoadedIDs = false
+	cr.hasLoadedCount = false
+	cr.hasLoadedAll = false
+	cr.cachedIDs = nil
+	cr.cachedCount = 0
+	cr.all = nil
 }
 
 // resetKeyCache clears memoized cache keys after a params change so they are
@@ -133,6 +153,11 @@ func (cr *CachedResult[T]) Count() (int64, error) {
 		return 0, errors.New("Count: CachedResult not properly initialized")
 	}
 
+	cr.refreshLoadedState()
+	return cr.countCached()
+}
+
+func (cr *CachedResult[T]) countCached() (int64, error) {
 	// 1. Check if count is already loaded in memory
 	if cr.hasLoadedCount {
 		return cr.cachedCount, nil
@@ -367,12 +392,7 @@ func (cr *CachedResult[T]) WithDeleted() *CachedResult[T] {
 	// Set the modified params on the new CachedResult
 	newCr.params = newParams
 	// Reset loaded state flags, as the query parameters have changed
-	newCr.hasLoadedCount = false
-	newCr.hasLoadedIDs = false
-	newCr.cachedIDs = nil
-	newCr.cachedCount = 0
-	newCr.hasLoadedAll = false
-	newCr.all = nil
+	newCr.resetLoadedState()
 	newCr.resetKeyCache()
 
 	return &newCr
@@ -613,10 +633,7 @@ func (cr *CachedResult[T]) invalidateCache() error {
 	locker.Unlock(countCacheKey)
 
 	// 3. Reset in-memory cache state to trigger reload on next access
-	cr.hasLoadedIDs = false
-	cr.hasLoadedCount = false
-	cr.cachedIDs = nil
-	cr.cachedCount = 0
+	cr.resetLoadedState()
 
 	return nil
 }
@@ -641,6 +658,7 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 		return nil, errors.New("Fetch: CachedResult not properly initialized")
 	}
 
+	cr.refreshLoadedState()
 	// 1. Ensure initial IDs are loaded (from cache or DB first attempt)
 	if !cr.hasLoadedIDs {
 		listCacheKey := cr.generateListCacheKey()
@@ -683,7 +701,7 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 	}
 
 	// Get total count for this query to determine if there are more records to fetch
-	totalCount, err := cr.Count()
+	totalCount, err := cr.countCached()
 	if err != nil {
 		log.Warnf("failed to get total count for query: %v", err)
 		// Even if count fails, we can still use cachedIDs
@@ -692,6 +710,7 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 
 	// Cached IDs already represent visible positions. Only fetch more IDs
 	// from the database when the page extends past the cached prefix.
+	pageOffset := offset
 	results := make([]T, 0, limit)
 	for len(results) < limit {
 		remaining := limit - len(results)
@@ -721,7 +740,10 @@ func (cr *CachedResult[T]) Fetch(offset, limit int) ([]T, error) {
 			}
 		}
 		if fromCache && len(results)-before < len(ids) {
+			// A deleted or hidden row shifts subsequent offsets. Re-read the
+			// entire page once, bypassing this stale list of IDs.
 			_ = cr.invalidateCache()
+			return cr.fetchVisiblePage(pageOffset, limit)
 		}
 		offset += len(ids)
 	}
@@ -865,7 +887,9 @@ func (cr *CachedResult[T]) countPreciseFromExecutor(ctx context.Context, executo
 // All retrieves all records matching the query.
 // It first gets the total count and then fetches all records using Fetch.
 func (cr *CachedResult[T]) All() ([]T, error) {
-	// 0. Check if already loaded
+	if cr.hasLoadedAll && !cr.thing.inTransaction() {
+		cr.refreshLoadedState()
+	}
 	if cr.hasLoadedAll {
 		return cr.all, nil
 	}
@@ -933,12 +957,7 @@ func (cr *CachedResult[T]) Where(where string, args ...interface{}) *CachedResul
 	newCr.params.Where = where
 	newCr.params.Args = args
 	// Reset loaded state
-	newCr.hasLoadedCount = false
-	newCr.hasLoadedIDs = false
-	newCr.cachedIDs = nil
-	newCr.cachedCount = 0
-	newCr.hasLoadedAll = false
-	newCr.all = nil
+	newCr.resetLoadedState()
 	newCr.resetKeyCache()
 	return &newCr
 }
@@ -956,12 +975,7 @@ func (cr *CachedResult[T]) Order(order string) *CachedResult[T] {
 	newCr := *cr
 	newCr.params.Order = order
 	// Reset loaded state
-	newCr.hasLoadedCount = false
-	newCr.hasLoadedIDs = false
-	newCr.cachedIDs = nil
-	newCr.cachedCount = 0
-	newCr.hasLoadedAll = false
-	newCr.all = nil
+	newCr.resetLoadedState()
 	newCr.resetKeyCache()
 	return &newCr
 }
@@ -981,12 +995,7 @@ func (cr *CachedResult[T]) Preload(preloads ...string) *CachedResult[T] {
 	newCr.params.Preloads = append([]string{}, cr.params.Preloads...)
 	newCr.params.Preloads = append(newCr.params.Preloads, preloads...)
 	// Reset loaded state
-	newCr.hasLoadedCount = false
-	newCr.hasLoadedIDs = false
-	newCr.cachedIDs = nil
-	newCr.cachedCount = 0
-	newCr.hasLoadedAll = false
-	newCr.all = nil
+	newCr.resetLoadedState()
 	newCr.resetKeyCache()
 	return &newCr
 }

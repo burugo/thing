@@ -819,3 +819,33 @@ func TestExpandInClausesBug(t *testing.T) {
 		require.Len(t, fetchedUsers, 2)
 	})
 }
+
+func TestFetchReusedQueryAfterDelete(t *testing.T) {
+	for _, deleted := range []int{0, 1} {
+		t.Run(fmt.Sprintf("delete_at_%d", deleted), func(t *testing.T) {
+			_, cleanup := setupSaveManyBatchDB(t, false)
+			defer cleanup()
+			users, err := thing.Use[*User]()
+			require.NoError(t, err)
+			batch := makeNewUsers("paged", 5)
+			require.NoError(t, users.SaveMany(batch))
+
+			query := users.Order("id ASC")
+			page, err := query.Fetch(1, 2)
+			require.NoError(t, err)
+			require.Len(t, page, 2)
+			require.Equal(t, batch[1].ID, page[0].ID)
+			require.NoError(t, users.Delete(batch[deleted]))
+
+			page, err = query.Fetch(1, 2)
+			require.NoError(t, err)
+			require.Len(t, page, 2)
+			require.Equal(t, batch[2].ID, page[0].ID)
+			require.Equal(t, batch[3].ID, page[1].ID)
+
+			count, err := query.Count()
+			require.NoError(t, err)
+			require.Equal(t, int64(4), count)
+		})
+	}
+}
